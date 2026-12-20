@@ -11,6 +11,14 @@ SUMMARIZE_VERSION = "summary-1"
 TRANSLATE_VERSION = "translate-1"
 REPAIR_VERSION = "repair-1"
 
+# Appended to a chapter's prompt when its first answer had paragraph numbers past the end of the
+# source, which usually means a paragraph was split and everything after it shifted by one.
+RENUMBER_NOTE = """
+
+NOTE: An earlier answer for this chapter had more numbered paragraphs than the chapter has. \
+Give exactly one output line for each numbered source paragraph, under that paragraph's own number: \
+never split a paragraph across two numbers, merge two, or add lines of your own."""
+
 BOOK_BRIEF = """\
 The book is 诡秘之主 (Lord of the Mysteries), a Chinese web novel. A modern Chinese office worker, \
 Zhou Mingrui, wakes in the body of Klein Moretti, a newly graduated history student in a Victorian-era, \

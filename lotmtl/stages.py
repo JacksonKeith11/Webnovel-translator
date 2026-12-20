@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from . import prompts
@@ -270,6 +270,16 @@ class TranslateStage(Stage):
         out, dups = parse_numbered(reply.text)
         usage = [reply.usage]
         check = check_translation(src, out, matcher, dups)
+        retried = False
+        if any(i.kind == "extra" for i in check.issues):
+            # A number past the end usually means a paragraph was split and every later one
+            # shifted, which repairing single paragraphs can't put right (and dropping the extra
+            # line would lose the real last paragraph). Translate the whole chapter once more.
+            retried = True
+            again = backend.complete(replace(job.request, user=job.request.user + prompts.RENUMBER_NOTE))
+            usage.append(again.usage)
+            out, dups = parse_numbered(again.text)
+            check = check_translation(src, out, matcher, dups)
         rounds = 0
         while check.issues and rounds < self.cfg.repair_rounds:
             # Soft issues (a glossary term missed) get one try; hard ones get every round.
@@ -288,13 +298,14 @@ class TranslateStage(Stage):
             del out[n]
         if check.hard:
             shown = "; ".join(str(i) for i in check.hard[:5])
-            raise ModelError(f"{len(check.hard)} paragraph problem(s) left after {rounds} "
-                             f"repair round(s): {shown}")
+            raise ModelError(f"{len(check.hard)} paragraph problem(s) left after "
+                             + ("a full retry and " if retried else "")
+                             + f"{rounds} repair round(s): {shown}")
         warnings = [str(i) for i in check.issues]
         if job.ctx.get("missing_recaps"):
             warnings.append(f"translated without {job.ctx['missing_recaps']} earlier recap(s)")
         data = {"paras": [out[n] for n in range(len(src))], "repairs": rounds,
-                "warnings": warnings}
+                "retried": retried, "warnings": warnings}
         return Outcome(data, reply.model, usage, warnings)
 
     def repair_request(self, job: Job, out: dict[int, str], check, targets: list[int]) -> Request:

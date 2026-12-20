@@ -19,6 +19,7 @@ WORDS = {"艾伦": "Allen", "格雷": "Gray", "灰港": "Ashport", "守灯会": 
 
 def fake_translate(user: str, drop: set[int] = frozenset(), misname: bool = False) -> str:
     chapter = user.split("CHAPTER (numbered paragraphs, [0] is the title):\n", 1)[1]
+    chapter = chapter.split("\n\n", 1)[0]   # a retry note may follow the chapter
     lines = []
     for line in chapter.splitlines():
         n, text = re.match(r"\[(\d+)\] (.*)", line).groups()
@@ -117,6 +118,33 @@ def test_unfixable_chapter_fails_and_is_not_saved(cfg, store):
                     log=lambda *a: None)
     assert len(st.failed) == 1 and store.output("translate", 1) is None
     assert len(fake.requests) == 1 + cfg.repair_rounds
+
+
+def test_extra_paragraph_gets_a_full_retry(cfg, store):
+    answers = []
+
+    def h(req):
+        answers.append(req)
+        text = fake_translate(req.user)
+        # The first answer splits a paragraph: one number too many at the end.
+        return text + f"\n[{len(text.splitlines())}] A stray line" if len(answers) == 1 else text
+    tr = make_stage("translate", cfg, store)
+    st = run_direct(tr, store.chapters([1]), FakeBackend(h), log=lambda *a: None)
+    assert st.done == 1 and not st.failed
+    assert len(answers) == 2 and prompts.RENUMBER_NOTE in answers[1].user
+    data = store.output_data("translate", 1)
+    assert data["retried"] and data["repairs"] == 0 and "A stray line" not in data["paras"]
+
+
+def test_extra_paragraph_twice_fails(cfg, store):
+    def h(req):
+        text = fake_translate(req.user)
+        return text + f"\n[{len(text.splitlines())}] A stray line"
+    fake = FakeBackend(h)
+    st = run_direct(make_stage("translate", cfg, store), store.chapters([1]), fake,
+                    log=lambda *a: None)
+    assert len(st.failed) == 1 and "a full retry" in st.failed[0]
+    assert len(fake.requests) == 2 and store.output("translate", 1) is None
 
 
 def test_glossary_change_makes_only_affected_chapters_stale(cfg, store):

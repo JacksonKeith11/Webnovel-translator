@@ -1,0 +1,169 @@
+"""End-to-end runs against a scripted backend: no network, no real model."""
+import json
+import re
+import zipfile
+
+import pytest
+
+from lotmtl import prompts
+from lotmtl.decide import decide
+from lotmtl.export import write_epub
+from lotmtl.llm import FakeBackend, ModelError
+from lotmtl.runner import collect, run_direct, submit_batch
+from lotmtl.stages import make_stage
+from lotmtl.store import Term
+
+# A tiny "translation dictionary" so the fake can translate the invented test text.
+WORDS = {"艾伦": "Allen", "格雷": "Gray", "灰港": "Ashport", "守灯会": "Lamplighters"}
+
+
+def fake_translate(user: str, drop: set[int] = frozenset(), misname: bool = False) -> str:
+    chapter = user.split("CHAPTER (numbered paragraphs, [0] is the title):\n", 1)[1]
+    lines = []
+    for line in chapter.splitlines():
+        n, text = re.match(r"\[(\d+)\] (.*)", line).groups()
+        if int(n) in drop:
+            continue
+        names = [WORDS[k] for k in WORDS if k in text]
+        if misname:
+            names = ["Alan" if x == "Allen" else x for x in names]
+        lines.append(f"[{n}] English for paragraph {n}" + (f" with {', '.join(names)}" if names else ""))
+    return "\n".join(lines)
+
+
+def fake_repair(user: str) -> str:
+    redo = user.split("SOURCE PARAGRAPHS TO TRANSLATE AGAIN:\n", 1)[1].split("\n\n", 1)[0]
+    out = []
+    for line in redo.splitlines():
+        n, text = re.match(r"\[(\d+)\] (.*)", line).groups()
+        names = [WORDS[k] for k in WORDS if k in text]
+        out.append(f"[{n}] Fixed paragraph {n}" + (f" with {', '.join(names)}" if names else ""))
+    return "\n".join(out)
+
+
+def handler(req):
+    if req.system == prompts.EXTRACT_SYSTEM:
+        return json.dumps({"terms": [
+            {"zh": "艾伦.格雷", "category": "person", "gloss": "the hero"},
+            {"zh": "老人", "category": "other", "gloss": "an old man"},
+            {"zh": "不存在的名字", "category": "person", "gloss": "made up"},  # not in text
+        ]})
+    if req.system == prompts.DECIDE_SYSTEM:
+        zhs = re.findall(r"^- (\S+)  \(occurs", req.user, re.M)
+        return json.dumps({"decisions": [
+            {"zh": zh, "is_term": zh != "老人", "category": "person", "reasoning": "r",
+             "alternatives": ["Alan Grey"], "en": "Alan Grey", "note": "", "review": 2}
+            for zh in zhs]})
+    if req.system == prompts.SUMMARIZE_SYSTEM:
+        return "Allen watches the rain in Ashport."
+    if req.system == prompts.REPAIR_SYSTEM:
+        return fake_repair(req.user)
+    return fake_translate(req.user)
+
+
+def test_extract_then_decide(cfg, store):
+    fake = FakeBackend(handler)
+    st = run_direct(make_stage("extract", cfg, store), store.chapters(), fake, log=lambda *a: None)
+    assert st.done == 5 and not st.failed
+    assert store.term("不存在的名字") is None             # not verbatim in the text: dropped
+    t = store.term("艾伦.格雷")
+    assert t.status == "candidate" and t.freq == 1 and t.first_seq == 1
+    # Already-decided terms are passed to the extractor as known.
+    assert "艾伦" in fake.requests[0].user.split("CHAPTER")[0]
+
+    store.upsert_term(Term(zh="老人", en=None, status="candidate", freq=2))
+    with store.tx() as c:
+        c.execute("UPDATE terms SET freq=2 WHERE zh='艾伦.格雷'")
+    stats = decide(cfg, store, fake, min_freq=2, log=lambda *a: None)
+    # The model said "Alan Grey"; the parts (艾伦 = Allen, 格雷 = Gray) win.
+    t = store.term("艾伦.格雷")
+    assert (t.status, t.en) == ("decided", "Allen Gray") and "Alan Grey" in t.alternatives
+    assert store.term("老人").status == "rejected"
+    assert stats.composed == 1 and stats.rejected == 1
+    assert "艾伦 = Allen" in fake.requests[-1].user  # related decided terms were shown
+
+
+def test_summarize_and_translate_direct(cfg, store):
+    fake = FakeBackend(handler)
+    run_direct(make_stage("summarize", cfg, store), store.chapters(), fake, log=lambda *a: None)
+    tr = make_stage("translate", cfg, store)
+    st = run_direct(tr, store.chapters(), fake, log=lambda *a: None)
+    assert st.done == 5 and not st.failed
+    data = store.output_data("translate", 1)
+    assert data["paras"][0] == "English for paragraph 0"
+    assert data["paras"][2].endswith("with Allen, Gray, Ashport")
+    # Chapter 2's prompt carries chapter 1's recap and only the glossary terms it uses.
+    req = next(r for r in fake.requests if "POSITION: Part 1 (灯匠), Chapter 2" in r.user)
+    assert "Chapter 1: Allen watches the rain" in req.user
+    assert "守灯会 = Lamplighters" in req.user and "灰港" not in req.user.split("CHAPTER (")[0]
+    assert tr.pending(store.chapters()) == []
+
+
+def test_repair_fixes_missing_and_misnamed(cfg, store):
+    fake = FakeBackend(lambda r: fake_repair(r.user) if r.system == prompts.REPAIR_SYSTEM
+                       else fake_translate(r.user, drop={1}, misname=True))
+    tr = make_stage("translate", cfg, store)
+    run_direct(tr, store.chapters([1]), fake, log=lambda *a: None)
+    data = store.output_data("translate", 1)
+    assert data["paras"][1] == "Fixed paragraph 1"
+    assert data["paras"][2] == "Fixed paragraph 2 with Allen, Gray, Ashport"
+    assert data["repairs"] == 1 and data["warnings"] == []
+    assert len(fake.requests) == 2
+
+
+def test_unfixable_chapter_fails_and_is_not_saved(cfg, store):
+    fake = FakeBackend(lambda r: "[0] Only a title")
+    st = run_direct(make_stage("translate", cfg, store), store.chapters([1]), fake,
+                    log=lambda *a: None)
+    assert len(st.failed) == 1 and store.output("translate", 1) is None
+    assert len(fake.requests) == 1 + cfg.repair_rounds
+
+
+def test_glossary_change_makes_only_affected_chapters_stale(cfg, store):
+    fake = FakeBackend(handler)
+    tr = make_stage("translate", cfg, store)
+    run_direct(tr, store.chapters(), fake, log=lambda *a: None)
+    store.upsert_term(Term(zh="守灯会", en="Lampkeepers", status="confirmed"))
+    tr = make_stage("translate", cfg, store)  # fresh matcher
+    stale = [c.seq for c in tr.pending(store.chapters())]
+    assert stale == [1, 2]  # the two chapters that mention 守灯会
+
+
+def test_batch_submit_collect_and_stale(cfg, store):
+    fake = FakeBackend(handler)
+    tr = make_stage("translate", cfg, store)
+    bid = submit_batch(tr, store.chapters(), fake)
+    store.upsert_term(Term(zh="灰港", en="Grayport", status="confirmed"))  # after submission
+    res = collect(store, fake, cfg, log=lambda *a: None)[bid]
+    assert res.stale == 2 and res.done == 3  # chapters with 灰港 answered an old question
+    assert store.batches("collected")[0]["id"] == bid
+    tr = make_stage("translate", cfg, store)
+    assert sorted(c.seq for c in tr.pending(store.chapters())) == [1, 4]
+
+
+def test_refusal_is_a_failure(cfg, store):
+    def refuse(req):
+        raise ModelError("model declined the request (category: None)")
+    st = run_direct(make_stage("translate", cfg, store), store.chapters([1]), FakeBackend(refuse),
+                    log=lambda *a: None)
+    assert st.failed and "declined" in st.failed[0]
+
+
+@pytest.mark.parametrize("bilingual", [False, True])
+def test_export(cfg, store, tmp_path, bilingual):
+    run_direct(make_stage("translate", cfg, store), store.chapters([1, 2, 4]),
+               FakeBackend(handler), log=lambda *a: None)
+    path = str(tmp_path / "out.epub")
+    n, skipped = write_epub(store, path, [c.seq for c in store.chapters()], title="Test",
+                            author="A", bilingual=bilingual)
+    assert n == 3 and skipped == [5, 7]
+    with zipfile.ZipFile(path) as z:
+        assert z.namelist()[0] == "mimetype"
+        assert z.getinfo("mimetype").compress_type == zipfile.ZIP_STORED
+        c1 = z.read("OEBPS/c0001.xhtml").decode()
+        nav = z.read("OEBPS/nav.xhtml").decode()
+        gl = z.read("OEBPS/glossary.xhtml").decode()
+    assert "<h2>Chapter 1: English for paragraph 0</h2>" in c1
+    assert ("雨下了一整夜。" in c1) == bilingual
+    assert "Part 1: 灯匠" in nav and "Part 2" in nav
+    assert "Lamplighters" in gl and "Allen" in gl

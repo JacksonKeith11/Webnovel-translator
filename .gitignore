@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# your working data: the book, the database, exports
+work/
+*.epub
+*.sqlite
+*.sqlite-*
+project.toml
+*.egg-info/

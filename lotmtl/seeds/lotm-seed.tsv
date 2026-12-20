@@ -1,0 +1,32 @@
+# Starter glossary: a few core names and terms so the first chapters have anchors.
+# Every row is editable: change a rendering with `lotmtl terms set 源 "English"`.
+zh	en	status	category	note
+周明瑞	Zhou Mingrui	seed	person	the modern man who wakes in Klein's body
+克莱恩	Klein	seed	person	the protagonist, Klein Moretti
+莫雷蒂	Moretti	seed	person	Klein's family name
+克莱恩.莫雷蒂	Klein Moretti	seed	person	the protagonist
+克莱恩·莫雷蒂	Klein Moretti	seed	person	the protagonist
+班森	Benson	seed	person	Klein's older brother
+梅丽莎	Melissa	seed	person	Klein's younger sister
+廷根	Tingen	seed	place	the city where Klein lives
+鲁恩	Loen	seed	place	the kingdom on the Northern Continent
+鲁恩王国	Kingdom of Loen	seed	place
+阿霍瓦郡	Awwa County	seed	place
+霍伊大学	Khoy University	seed	organisation	Klein's university
+北大陆	Northern Continent	seed	place
+南大陆	Southern Continent	seed	place
+黑夜女神	Evernight Goddess	seed	deity	a goddess of night and dreams; Klein's mother was a believer
+值夜者	Nighthawks	seed	organisation	the Evernight church's Beyonder unit
+赫密斯文	Hermes	seed	concept	an ancient script used in rituals and tombs
+古弗萨克语	Ancient Feysac	seed	concept	the ancient language at the root of the Northern Continent's scripts
+非凡者	Beyonder	seed	concept	a person with powers gained through potions
+序列	Sequence	seed	concept	a rank on a Beyonder pathway, numbered 9 (lowest) to 0
+魔药	potion	seed	concept	what a Beyonder drinks to advance a Sequence
+占卜家	Seer	seed	sequence	Sequence 9 of Klein's pathway
+小丑	Clown	seed	contextual	a Sequence name; also the title of Part 1; an ordinary word for clown elsewhere
+无面人	Faceless	seed	sequence	a Sequence name; also the title of Part 2
+灰雾	gray fog	seed	concept	the mysterious fog above which Klein's space lies
+塔罗会	Tarot Club	seed	organisation	the secret gathering Klein hosts above the gray fog
+愚者	The Fool	seed	codename	tarot codename Klein uses; an ordinary word elsewhere
+倒吊人	The Hanged Man	seed	codename	tarot codename in the Tarot Club; also the title of Part 7
+正义	Justice	seed	contextual	only when it is the Tarot Club codename; otherwise translate as an ordinary word

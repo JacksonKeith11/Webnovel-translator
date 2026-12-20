@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lotm-translator"
+version = "0.1.0"
+description = "A consistency-first Chinese-to-English translation pipeline built for Lord of the Mysteries"
+requires-python = ">=3.11"
+dependencies = ["anthropic>=2.20"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+lotmtl = "lotmtl.cli:main"
+
+[tool.setuptools]
+packages = ["lotmtl"]
+
+[tool.setuptools.package-data]
+lotmtl = ["project.example.toml", "seeds/*.tsv"]

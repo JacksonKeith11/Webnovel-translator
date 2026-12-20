@@ -1,0 +1,130 @@
+"""Reading and checking a numbered translation.
+
+Paragraphs go in numbered and must come back numbered one-to-one. That single
+constraint turns "did the model skip or truncate anything?" from a guess based
+on length into an exact check, lets a fix target just the broken paragraphs,
+and keeps source and translation aligned for a side-by-side edition.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from .glossary import Matcher, english_present
+from .textutil import cjk_chars
+
+OMIT = "<omit>"
+_LINE = re.compile(r"^\s*\[(\d+)\]\s?(.*)$")
+
+
+def number_paragraphs(paras: list[str]) -> str:
+    return "\n".join(f"[{i}] {p}" for i, p in enumerate(paras))
+
+
+def parse_numbered(text: str) -> tuple[dict[int, str], list[int]]:
+    """Parse `[n] text` lines. Returns ({n: text}, duplicate numbers).
+
+    A line without a number continues the paragraph above it (a model sometimes
+    breaks a long paragraph or a verse across lines)."""
+    out: dict[int, str] = {}
+    dups: list[int] = []
+    cur: int | None = None
+    for line in text.splitlines():
+        m = _LINE.match(line)
+        if m:
+            cur = int(m.group(1))
+            if cur in out:
+                dups.append(cur)
+            out[cur] = m.group(2).strip()
+        elif cur is not None and line.strip():
+            out[cur] = (out[cur] + " " + line.strip()).strip()
+    return out, dups
+
+
+@dataclass
+class Issue:
+    para: int
+    kind: str      # missing | extra | duplicate | chinese | empty | term | avoid
+    detail: str
+    hard: bool     # hard issues must be fixed; soft ones are repaired once, then reported
+
+    def __str__(self) -> str:
+        return f"[{self.para}] {self.kind}: {self.detail}"
+
+
+@dataclass
+class Check:
+    issues: list[Issue] = field(default_factory=list)
+
+    @property
+    def hard(self) -> list[Issue]:
+        return [i for i in self.issues if i.hard]
+
+    @property
+    def ok(self) -> bool:
+        return not self.issues
+
+    def paras(self, hard_only: bool = False) -> list[int]:
+        src = self.hard if hard_only else self.issues
+        return sorted({i.para for i in src if i.kind != "extra"})
+
+
+def check_translation(source: list[str], out: dict[int, str], matcher: Matcher,
+                      dups: list[int] | None = None) -> Check:
+    """Check a parsed translation against its source paragraphs (index 0 = title)."""
+    c = Check()
+    for n in dups or []:
+        c.issues.append(Issue(n, "duplicate", "number used more than once", True))
+    for n in sorted(set(out) - set(range(len(source)))):
+        c.issues.append(Issue(n, "extra", "no such paragraph in the source", True))
+    for n, src in enumerate(source):
+        en = out.get(n)
+        if en is None:
+            c.issues.append(Issue(n, "missing", "paragraph not in the output", True))
+            continue
+        if en == OMIT:
+            continue
+        if not en.strip():
+            c.issues.append(Issue(n, "empty", "paragraph is empty", True))
+            continue
+        left = cjk_chars(en)
+        if left:
+            c.issues.append(Issue(n, "chinese", f"untranslated: {''.join(left)[:20]}", True))
+        for _, t in matcher.scan(src):
+            # "contextual" terms are a title in some places and an ordinary word in
+            # others (正义 is the codename Justice, or just justice); the translator
+            # sees them with their note, but they can't be checked mechanically.
+            if t.status == "rejected" or not t.en or t.category == "contextual":
+                continue
+            if not english_present(t.en, en):
+                c.issues.append(Issue(n, "term", f"source has {t.zh}, which must be rendered "
+                                                 f"{t.en!r}", False))
+            for bad in t.avoid or []:
+                if english_present(bad, en):
+                    c.issues.append(Issue(n, "avoid", f"{bad!r} must not be used for {t.zh}; "
+                                                      f"use {t.en!r}", False))
+    # one term issue per (paragraph, term) is enough
+    seen, uniq = set(), []
+    for i in c.issues:
+        k = (i.para, i.kind, i.detail)
+        if k not in seen:
+            seen.add(k)
+            uniq.append(i)
+    c.issues = uniq
+    return c
+
+
+def length_outliers(source: list[str], out: dict[int, str], min_ratio: float = 0.9) -> list[int]:
+    """Paragraphs whose English is suspiciously short for their Chinese.
+
+    English runs roughly 2.5–4 characters per Chinese character, so less than
+    about one-to-one on a paragraph of any length usually means something was
+    dropped. A report, not a hard check: terse lines can be legitimately short."""
+    flagged = []
+    for n, src in enumerate(source):
+        en = out.get(n, "")
+        if n == 0 or en == OMIT or len(src) < 25:
+            continue
+        if len(en) < min_ratio * len(src):
+            flagged.append(n)
+    return flagged

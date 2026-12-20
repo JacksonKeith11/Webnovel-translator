@@ -27,6 +27,7 @@ class RunStats:
     stale: int = 0
     waits: int = 0           # times the run slept through a usage limit
     stopped: str = ""        # why the run stopped early, if it did
+    reset_at: float | None = None  # when the usage limit that stopped it resets, if known
 
 
 DEFAULT_LIMIT_WAIT = 30 * 60  # when a limit message doesn't say when it resets
@@ -41,7 +42,7 @@ def _record(stage: Stage, job, out, batch_first: bool) -> None:
 
 def run_direct(stage: Stage, chapters: list[Chapter], backend: Backend,
                concurrency: int = 1, log=print, wait_on_limit: bool = True,
-               sleep=time.sleep, now=time.time) -> RunStats:
+               sleep=time.sleep, now=time.time, should_stop=None) -> RunStats:
     """Run a stage over chapters, `concurrency` at a time.
 
     On a Claude plan the run will meet usage limits. When one is hit, nothing is
@@ -49,7 +50,11 @@ def run_direct(stage: Stage, chapters: list[Chapter], backend: Backend,
     flight finish, and then the run either sleeps until the limit resets and
     carries on (`wait_on_limit`), or stops with the rest still pending, ready for
     the same command to pick up later. A setup problem (not signed in, unknown
-    model) stops the run at once rather than failing every chapter."""
+    model) stops the run at once rather than failing every chapter.
+
+    `should_stop`, if given, is asked before each chapter starts; once it returns
+    true, no new chapter starts, the ones in flight finish, and the run returns
+    with the rest pending (a pause from outside, such as a web page)."""
     stats = RunStats()
     chs = {c.seq: c for c in chapters}
     jobs = {seq: stage.prepare(c) for seq, c in chs.items()}
@@ -64,7 +69,12 @@ def run_direct(stage: Stage, chapters: list[Chapter], backend: Backend,
     try:
         with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
             while queue or inflight:
-                while queue and not limit and len(inflight) < max(1, concurrency):
+                if queue and not stats.stopped and should_stop and should_stop():
+                    stats.stopped = f"stopped; {len(queue)} chapter(s) left pending"
+                if stats.stopped and not inflight:
+                    log(f"  {stats.stopped}")
+                    break
+                while queue and not limit and not stats.stopped and len(inflight) < max(1, concurrency):
                     seq = queue.popleft()
                     inflight[pool.submit(work, jobs[seq])] = seq
                 if inflight:
@@ -95,6 +105,7 @@ def run_direct(stage: Stage, chapters: list[Chapter], backend: Backend,
                     if not wait_on_limit:
                         stats.stopped = (f"usage limit reached; {len(queue)} chapter(s) left "
                                          f"pending ({limit})")
+                        stats.reset_at = limit.reset_at
                         log(f"  {stats.stopped}")
                         break
                     until = limit.reset_at or now() + DEFAULT_LIMIT_WAIT

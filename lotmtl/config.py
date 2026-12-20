@@ -37,7 +37,7 @@ class Config:
 
 
 def example_text() -> str:
-    return resources.files("lotmtl").joinpath("project.example.toml").read_text(encoding="utf-8")
+    return resources.files(__package__).joinpath("project.example.toml").read_text(encoding="utf-8")
 
 
 def load(path: str = "project.toml") -> Config:

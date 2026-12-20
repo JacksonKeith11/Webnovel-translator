@@ -150,7 +150,22 @@ def test_limit_without_waiting_leaves_rest_pending(cfg, store):
     stats = run_direct(tr, store.chapters(), FakeBackend(h), log=lambda *a: None,
                        wait_on_limit=False)
     assert stats.done == 2 and not stats.failed and "usage limit" in stats.stopped
+    assert stats.reset_at == 2000.0
     assert len(tr.pending(store.chapters())) == 3        # same command picks these up later
+
+
+def test_should_stop_pauses_between_chapters(cfg, store):
+    from tests.test_pipeline import handler
+    calls = []
+
+    def h(req):
+        calls.append(1)
+        return handler(req)
+    tr = make_stage("translate", cfg, store)
+    stats = run_direct(tr, store.chapters(), FakeBackend(h), log=lambda *a: None,
+                       should_stop=lambda: len(calls) >= 2)
+    assert stats.done == 2 and stats.stopped.startswith("stopped")
+    assert len(tr.pending(store.chapters())) == 3
 
 
 def test_setup_error_stops_the_run(cfg, store):

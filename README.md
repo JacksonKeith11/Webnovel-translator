@@ -1,8 +1,11 @@
 # lotm-translator
 
 A translation pipeline for **Lord of the Mysteries** (诡秘之主): Chinese EPUB in, English EPUB out,
-with names and terms held consistent across all ~1,400 chapters. It uses Claude through the
-Anthropic API.
+with names and terms held consistent across all ~1,400 chapters.
+
+It runs on your **Claude plan** by default: each request goes through Claude Code (`claude -p`) on
+your computer and counts against your plan's usage, with no API key and no per-token bill. It can
+also use the Claude API instead, billed per token, which adds half-price Message Batches.
 
 No novel text ships with this repository. You bring your own EPUB.
 
@@ -23,7 +26,7 @@ machine translation breaks.
 | A model leaves Chinese in, or misses a glossary term | Every reply is **checked**: Chinese left over, empty paragraphs, required renderings missing, retired renderings used. **Only the broken paragraphs** are re-translated, with the English around them for continuity. A chapter that can't be fixed is never saved half-done. |
 | Callbacks, running jokes and scene state get lost between chapters | Each chapter is translated with **recaps of the chapters just before it**. The recaps are written chapter by chapter, independently, so they can run in parallel and in batches, unlike a rolling summary that has to run in sequence. |
 | Fixing one name means re-running the whole book | Every output is saved under a **content key** (source + the glossary entries it uses + prompt version + model + effort). Change a rendering and only the chapters that contain it become pending. Recaps aren't part of the translation key, so a reworded recap doesn't trigger re-translation. |
-| A full book costs a lot | Every stage can run as a **Message Batch** at half price. The static system prompt is cached. `estimate` prices a run before you start, and it switches to measured numbers once some chapters have run. |
+| A full book takes a lot of usage | On a plan, a run **paces itself through usage limits**: when one is hit, the chapter goes back in the queue and the run sleeps until the reset, then carries on (or stops, with `--no-wait`, and resumes when you rerun it). On the API, every stage can run as a **Message Batch** at half price. `estimate` sizes a run before you start, and it switches to measured numbers once some chapters have run. |
 | Author notes get translated as story ("PS: vote for me!") | The reader drops leave notices and afterwords, postscripts at the end of chapters, and thank-you notes in titles. The translator can mark any leftover as `<omit>`. |
 
 There's deliberately no separate English-only polish pass. With a strong translator model and a
@@ -41,13 +44,18 @@ pip install -e '.[dev]'
 python -m pytest -q
 ```
 
-Credentials: `ant auth login` (or set `ANTHROPIC_API_KEY`). Then, in a working folder:
+To run on your Claude plan, install [Claude Code](https://code.claude.com) and sign in once by
+running `claude` and choosing your Claude account. Then, in a working folder:
 
 ```bash
 lotmtl init                       # writes project.toml, loads a small starter glossary
+lotmtl doctor                     # checks Claude Code is installed and signed in (one tiny request)
 lotmtl ingest path/to/book.epub   # chapters, side stories; author notes set aside
-lotmtl estimate                   # what the remaining stages would cost
+lotmtl estimate                   # how much usage the stages would take
 ```
+
+Keep the working folder somewhere permanent, such as your own computer: it holds the database
+with the glossary, recaps and translations, and it contains the book, so it doesn't belong in git.
 
 ## The pipeline
 
@@ -86,18 +94,20 @@ lotmtl show 1
 lotmtl export first-five.epub --range 1-5
 ```
 
-Then a whole part at half price:
+Then a whole part. On a plan this can run for hours or days. Leave it running in a terminal you
+won't close, or under `tmux`/`screen`: it sleeps through usage limits and carries on. Ctrl-C is
+safe, because finished chapters are saved, and the same command continues where it stopped.
 
 ```bash
-lotmtl extract --range p1 --batch     # p1 = Part 1; "1-213" works too
-lotmtl batch collect                  # once it has ended (usually within an hour)
+lotmtl extract --range p1             # p1 = Part 1; "1-213" works too
 lotmtl decide
-lotmtl summarize --range p1 --batch
-lotmtl batch collect
-lotmtl translate --range p1 --batch
-lotmtl batch collect
+lotmtl summarize --range p1
+lotmtl translate --range p1
 lotmtl check --range p1
 ```
+
+With the API backend, add `--batch` to `extract`, `summarize` and `translate` for half price, and
+run `lotmtl batch collect` once each batch has ended (usually within an hour).
 
 Selections: `1-50` means running chapter numbers across the book (the book's own 第N章 numbering
 restarts in every part), `p3` means a whole part, and `s1440-s1447` means document positions
@@ -106,16 +116,32 @@ restarts in every part), `p3` means a whole part, and `s1440-s1447` means docume
 ## Settings
 
 `project.toml` (written by `init`) sets the model and effort for each stage. Everything defaults to
-**Claude Opus 5.5**. Translation is most of the bill. At list prices, the whole book with
-batching costs roughly $63 to translate on Opus 5.5, $32 on Sonnet 5.5 and under $2 on Haiku 5.5,
-plus about $35 for extraction and recaps on Opus. These are estimates from character counts;
-`lotmtl estimate` gives yours, and `lotmtl status` shows what you've spent. If you're thinking of
-switching the translator model, try a few chapters on each and compare first.
+**Claude Opus 5.5**. If you're thinking of switching the translator model, try a few chapters on
+each and compare first.
 
-`[run]` sets parallelism for direct runs, how many earlier chapters' recaps go with each chapter,
-repair rounds, and the refusal fallback. When the fallback is on, a request the model declines is
-retried on a fallback model in the same call, for direct runs. Batches don't support it; a
-declined batch item is reported on collect and can be re-run directly.
+`[run] backend` chooses how requests reach Claude:
+
+| backend | how | needs | limits and cost |
+|---|---|---|---|
+| `claude-code` (default) | `claude -p` on your computer | Claude Code, signed in with your Claude plan | your plan's usage limits; no per-token bill; no batches |
+| `api` | the Claude API | `ant auth login` or `ANTHROPIC_API_KEY` | billed per token; `--batch` for half price |
+
+The whole book is roughly 26M tokens in and 6M out across extraction, recaps and translation.
+On a plan, that's many usage windows, so expect days rather than hours; `lotmtl status` shows
+usage per chapter once a few have run. On the API, at list prices with batching, it costs
+roughly $63 to translate on Opus 5.5 or $32 on Sonnet 5.5, plus about $35 for extraction and
+recaps.
+
+Each `claude -p` call runs with the stage's own system prompt, no tools, `--safe-mode` (so your
+CLAUDE.md files, plugins, hooks and MCP servers stay out of the prompt), in an empty scratch
+folder, without saving a session. If `claude auth status` shows an API key rather than your Claude
+account, `doctor` warns you, because those calls would bill to the API. A large scripted run is
+the kind of use a plan's terms speak to; check yours before translating the whole book.
+
+Other `[run]` settings: `concurrency` (chapters at a time; default 1, since more just spends the
+plan's allowance faster), `wait_on_limit`, `call_timeout`, how many earlier chapters' recaps go
+with each chapter, repair rounds, and, for the API, the refusal fallback (a declined request is
+retried on a fallback model in the same call).
 
 ## Glossary statuses
 
@@ -142,10 +168,10 @@ lotmtl/
   stages.py     extract / summarize / translate: prepare → finish (check, repair) → save
   decide.py     glossary decisions in ordered batches
   validate.py   numbered-paragraph parsing and checks
-  runner.py     direct runs (parallel) and Message Batches (submit, collect)
-  llm.py        Claude backend (streaming, caching, refusal fallback, batches) and a test fake
+  runner.py     direct runs (paced through plan usage limits) and Message Batches (API)
+  llm.py        Claude Code backend (plan), Claude API backend, and a test fake
   estimate.py   cost estimates, calibrated by real usage once available
   export.py     EPUB 3 writer, optionally bilingual
   cli.py        the `lotmtl` command
-tests/          synthetic EPUB and a scripted model; no network
+tests/          synthetic EPUB, a scripted model and a fake `claude` command; no network
 ```

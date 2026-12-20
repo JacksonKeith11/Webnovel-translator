@@ -14,6 +14,7 @@ from .epub_in import classify, numbering_problems, read_epub
 from .estimate import PRICES, estimate
 from .export import write_epub
 from .glossary import active_matcher, consistency_problems
+from .llm import BackendSetupError, ModelError, Request, UsageLimitError
 from .runner import collect, run_direct, submit_batch
 from .stages import label, make_stage
 from .store import TERM_ACTIVE, Store, Term
@@ -23,8 +24,15 @@ SEED = os.path.join(os.path.dirname(__file__), "seeds", "lotm-seed.tsv")
 
 
 def _backend(cfg: Config):
+    if cfg.backend == "claude-code":
+        from .llm import ClaudeCodeBackend
+        return ClaudeCodeBackend(cfg.claude_bin, timeout=cfg.call_timeout)
     from .llm import ClaudeBackend
     return ClaudeBackend(refusal_fallback=cfg.refusal_fallback)
+
+
+def _on_plan(cfg: Config) -> bool:
+    return cfg.backend == "claude-code"
 
 
 def _open(args) -> tuple[Config, Store]:
@@ -117,13 +125,26 @@ def cmd_stage(args):
         job = stage.prepare(todo[0])
         print("--- system ---\n" + job.request.system + "\n--- user ---\n" + job.request.user)
         return
+    if args.batch and _on_plan(cfg):
+        sys.exit("--batch needs the API backend (Message Batches aren't part of a Claude plan); "
+                 "run without --batch, or set backend = \"api\" in project.toml")
     backend = _backend(cfg)
     if args.batch:
         bid = submit_batch(stage, todo, backend)
         print(f"submitted batch {bid}; run `lotmtl batch collect` when it has ended")
         return
-    stats = run_direct(stage, todo, backend, args.concurrency or cfg.concurrency)
-    print(f"{stats.done} done, {len(stats.failed)} failed, {stats.warnings} warning(s)")
+    wait_on_limit = cfg.wait_on_limit and not args.no_wait
+    try:
+        stats = run_direct(stage, todo, backend, args.concurrency or cfg.concurrency,
+                           wait_on_limit=wait_on_limit)
+    except BackendSetupError as e:
+        sys.exit(f"stopped: {e}")
+    except KeyboardInterrupt:
+        sys.exit("\ninterrupted; finished chapters are saved, run the same command to continue")
+    print(f"{stats.done} done, {len(stats.failed)} failed, {stats.warnings} warning(s)"
+          + (f", waited out {stats.waits} usage limit(s)" if stats.waits else ""))
+    if stats.stopped:
+        print(f"stopped early: {stats.stopped}. Run the same command later to continue.")
 
 
 def cmd_decide(args):
@@ -132,7 +153,13 @@ def cmd_decide(args):
     print(f"{len(pending)} candidate(s) with at least {args.min_freq} occurrence(s)")
     if not pending or args.dry_run:
         return
-    stats = decide(cfg, store, _backend(cfg), limit=args.limit, min_freq=args.min_freq)
+    try:
+        stats = decide(cfg, store, _backend(cfg), limit=args.limit, min_freq=args.min_freq)
+    except UsageLimitError as e:
+        sys.exit(f"usage limit reached ({e}); decisions so far are saved. "
+                 "Run `lotmtl decide` again after the reset to continue.")
+    except BackendSetupError as e:
+        sys.exit(f"stopped: {e}")
     print(f"{stats.decided} decided, {stats.rejected} rejected as not terms, "
           f"{stats.composed} full name(s) composed from their parts")
     probs = consistency_problems(store.terms())
@@ -233,6 +260,8 @@ def cmd_batch(args):
             print(f"{b['id']}\t{b['stage']}\t{b['status']}\t{b['created_at']}\t"
                   f"{len(json.loads(b['items']))} item(s)")
         return
+    if _on_plan(cfg):
+        sys.exit("Message Batches need the API backend; this project uses Claude Code on your plan")
     backend = _backend(cfg)
     if args.action == "status":
         for b in store.batches("submitted"):
@@ -298,6 +327,9 @@ def cmd_estimate(args):
     cfg, store = _open(args)
     seqs = select(store, args.range)
     stages = [args.stage] if args.stage else ["extract", "summarize", "translate"]
+    if _on_plan(cfg):
+        estimate_plan(store, cfg, seqs, stages)
+        return
     total_d = total_b = 0.0
     for s in stages:
         e = estimate(store, s, cfg.model(s), cfg.effort.get(s), seqs)
@@ -315,6 +347,60 @@ def cmd_estimate(args):
             if m in PRICES:
                 e = estimate(store, "translate", m, cfg.effort.get("translate"), seqs)
                 print(f"  {m:<18} ${e.batch:,.2f}")
+
+
+def estimate_plan(store: Store, cfg: Config, seqs: list[int], stages: list[str]) -> None:
+    """On a plan there's no bill; what matters is how much usage a run takes."""
+    total_in = total_out = 0
+    for s in stages:
+        e = estimate(store, s, cfg.model(s), cfg.effort.get(s), seqs)
+        total_in += e.input_tokens
+        total_out += e.output_tokens
+        src = "measured" if e.measured else "guessed"
+        print(f"{s:<10} {e.model:<18} {e.chapters:>5} ch  ~{e.input_tokens / 1e6:.1f}M tokens in, "
+              f"~{e.output_tokens / 1e6:.1f}M out ({src})")
+    print(f"total: ~{total_in / 1e6:.1f}M in, ~{total_out / 1e6:.1f}M out, against your Claude "
+          "plan's usage limits (no per-token bill).")
+    print("How long that takes depends on your plan. Run a few chapters, then check "
+          "`lotmtl status` for usage per chapter; with wait_on_limit on, a long run sleeps "
+          "through each limit and carries on.")
+
+
+def cmd_doctor(args):
+    """Check that Claude Code is installed and signed in, with one tiny request."""
+    cfg, store = _open(args)
+    print(f"backend: {cfg.backend}")
+    if not _on_plan(cfg):
+        print("API backend: credentials come from `ant auth login` or ANTHROPIC_API_KEY")
+        return
+    import shutil
+    import subprocess
+    path = shutil.which(cfg.claude_bin)
+    if not path:
+        sys.exit(f"`{cfg.claude_bin}` is not on PATH. Install Claude Code, run `claude` once to "
+                 "sign in with your Claude plan, or set claude_bin in project.toml.")
+    ver = subprocess.run([path, "--version"], capture_output=True, text=True).stdout.strip()
+    print(f"claude: {path} ({ver})")
+    auth = subprocess.run([path, "auth", "status"], capture_output=True, text=True)
+    try:
+        info = json.loads(auth.stdout)
+    except json.JSONDecodeError:
+        info = {}
+    if info and not info.get("loggedIn"):
+        sys.exit("Claude Code is not signed in: run `claude` once and sign in with your Claude plan")
+    method = info.get("authMethod", "unknown")
+    print(f"sign-in: {method}")
+    if "api" in method.lower() and "key" in method.lower():
+        print("  note: Claude Code is using an API key, so these calls bill to the API, not your "
+              "plan. Run `claude auth login` and choose your Claude account to use the plan.")
+    model = cfg.model("translate")
+    print(f"sending a one-line test request with {model}...")
+    try:
+        r = _backend(cfg).complete(Request(model, "Answer with one word.", "Say OK.",
+                                           effort="low"))
+    except ModelError as e:
+        sys.exit(f"test request failed: {e}")
+    print(f"reply: {r.text.strip()[:40]!r} (model {r.model}); ready to translate on your plan")
 
 
 def cmd_export(args):
@@ -345,7 +431,17 @@ def cmd_status(args):
         cost = (r["i"] * pin + r["o"] * pout + r["cr"] * pcr + r["cw"] * pin * 1.25) / 1e6
         spent += cost * (0.5 if r["batch"] else 1)
     if rows:
-        print(f"spent so far: about ${spent:,.2f} (list prices)")
+        if _on_plan(cfg):
+            n = store.q("SELECT COUNT(*) n FROM outputs WHERE stage='translate'")[0]["n"]
+            tr = store.q("SELECT SUM(input+cache_read+cache_write) i, SUM(output) o FROM usage_log"
+                         " WHERE stage='translate'")[0]
+            print(f"used so far: about ${spent:,.2f} at API list prices, from your plan's usage"
+                  " instead (no bill)")
+            if n and tr["i"]:
+                print(f"translation averages ~{tr['i'] / n / 1000:.0f}k tokens in and "
+                      f"~{tr['o'] / n / 1000:.0f}k out per chapter")
+        else:
+            print(f"spent so far: about ${spent:,.2f} (list prices)")
 
 
 # ---------------------------------------------------------------------- parser
@@ -375,10 +471,13 @@ def build_parser() -> argparse.ArgumentParser:
                            ("translate", "translate chapters")):
         s = sub.add_parser(name, help=helptext)
         s.add_argument("--range", help='chapters: "1-50", "p2" (a part), "s1440-s1447"')
-        s.add_argument("--batch", action="store_true", help="send as a Message Batch (half price)")
+        s.add_argument("--batch", action="store_true",
+                       help="API backend only: send as a Message Batch (half price)")
         s.add_argument("--force", action="store_true", help="redo chapters that are up to date")
         s.add_argument("--dry-run", action="store_true", help="print the first prompt and stop")
         s.add_argument("--concurrency", type=int)
+        s.add_argument("--no-wait", action="store_true",
+                       help="on a plan usage limit, stop instead of waiting for the reset")
         s.set_defaults(func=cmd_stage, stage=name)
 
     s = sub.add_parser("decide", help="choose English renderings for candidate terms")
@@ -408,7 +507,7 @@ def build_parser() -> argparse.ArgumentParser:
     tsub.add_parser("recount")
     s.set_defaults(func=cmd_terms)
 
-    s = sub.add_parser("batch", help="list, check or collect Message Batches")
+    s = sub.add_parser("batch", help="API backend: list, check or collect Message Batches")
     s.add_argument("action", choices=["list", "status", "collect"])
     s.add_argument("id", nargs="?")
     s.set_defaults(func=cmd_batch)
@@ -422,7 +521,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--zh", action="store_true", help="interleave the Chinese")
     s.set_defaults(func=cmd_show)
 
-    s = sub.add_parser("estimate", help="rough cost of the remaining stages")
+    s = sub.add_parser("estimate", help="rough usage (plan) or cost (API) of the stages")
     s.add_argument("--range")
     s.add_argument("--stage", choices=["extract", "summarize", "translate"])
     s.set_defaults(func=cmd_estimate)
@@ -434,7 +533,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-glossary", action="store_true")
     s.set_defaults(func=cmd_export)
 
-    s = sub.add_parser("status", help="progress and spend")
+    s = sub.add_parser("doctor", help="check Claude Code is installed and signed in")
+    s.set_defaults(func=cmd_doctor)
+
+    s = sub.add_parser("status", help="progress and usage")
     s.set_defaults(func=cmd_status)
     return p
 

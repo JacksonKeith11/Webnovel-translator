@@ -8,9 +8,9 @@ author = "Cuttlefish That Loves Diving"
 db = "work/lotm.sqlite"
 
 # The model for each stage. Everything defaults to Claude Opus 5.5. Translation is
-# most of the bill (see `lotmtl estimate`), so it is the role where a cheaper model
-# saves the most, e.g. "claude-sonnet-5-5" (half the price) or "claude-haiku-5-5".
-# Try one on a few chapters and compare before switching a whole run.
+# most of the work (see `lotmtl estimate`), so it is the role where a lighter model
+# saves the most usage, e.g. "claude-sonnet-5-5" or "claude-haiku-5-5". Try one on a
+# few chapters and compare before switching a whole run.
 [models]
 extract = "claude-opus-5-5"
 decide = "claude-opus-5-5"
@@ -25,8 +25,18 @@ summarize = "low"
 translate = "medium"
 
 [run]
-concurrency = 4          # parallel requests for direct (non-batch) runs
+# How requests reach Claude:
+#   "claude-code"  through the Claude Code CLI, signed in with your Claude plan.
+#                  Counts against the plan's usage limits; no per-token bill.
+#                  Needs Claude Code installed and signed in (`lotmtl doctor`).
+#   "api"          through the Claude API with an API key, billed per token.
+#                  Allows --batch (half price).
+backend = "claude-code"
+claude_bin = "claude"    # the Claude Code command, if it isn't on PATH as `claude`
+call_timeout = 1800      # seconds to wait for one claude -p call
+wait_on_limit = true     # on a plan usage limit, sleep until it resets and carry on
+concurrency = 1          # chapters at a time; more uses the plan's allowance faster
 context_chapters = 3     # recaps of this many earlier chapters go with each chapter
 repair_rounds = 2        # attempts to fix broken paragraphs before giving up on a chapter
-refusal_fallback = true  # let the API retry a declined request on a fallback model
+refusal_fallback = true  # api backend: retry a declined request on a fallback model
 decide_batch_size = 30   # candidates per glossary decision request

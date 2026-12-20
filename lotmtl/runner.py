@@ -1,18 +1,20 @@
-"""Running a stage over chapters: directly (parallel requests) or as a Message Batch.
+"""Running a stage over chapters: directly, or (API backend only) as a Message Batch.
 
-Direct runs suit a handful of chapters and trying settings out. Batches cost half
-as much and suit whole parts of the book; they usually finish within an hour
-(at most a day), after which `collect` checks every reply the same way a direct
-run would, sending any repairs directly.
+Direct runs are the only kind on a Claude plan; they pace themselves through the
+plan's usage limits. On the API, batches cost half as much and suit whole parts
+of the book; they usually finish within an hour (at most a day), after which
+`collect` checks every reply the same way a direct run would.
 """
 from __future__ import annotations
 
 import json
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 
 from .epub_in import Chapter
-from .llm import Backend, ModelError
+from .llm import Backend, BackendSetupError, ModelError, UsageLimitError
 from .stages import Stage, label, make_stage
 from .store import Store
 
@@ -23,6 +25,11 @@ class RunStats:
     failed: list[str] = field(default_factory=list)
     warnings: int = 0
     stale: int = 0
+    waits: int = 0           # times the run slept through a usage limit
+    stopped: str = ""        # why the run stopped early, if it did
+
+
+DEFAULT_LIMIT_WAIT = 30 * 60  # when a limit message doesn't say when it resets
 
 
 def _record(stage: Stage, job, out, batch_first: bool) -> None:
@@ -33,30 +40,76 @@ def _record(stage: Stage, job, out, batch_first: bool) -> None:
 
 
 def run_direct(stage: Stage, chapters: list[Chapter], backend: Backend,
-               concurrency: int = 4, log=print) -> RunStats:
+               concurrency: int = 1, log=print, wait_on_limit: bool = True,
+               sleep=time.sleep, now=time.time) -> RunStats:
+    """Run a stage over chapters, `concurrency` at a time.
+
+    On a Claude plan the run will meet usage limits. When one is hit, nothing is
+    marked failed: the chapter goes back in the queue, the chapters already in
+    flight finish, and then the run either sleeps until the limit resets and
+    carries on (`wait_on_limit`), or stops with the rest still pending, ready for
+    the same command to pick up later. A setup problem (not signed in, unknown
+    model) stops the run at once rather than failing every chapter."""
     stats = RunStats()
-    jobs = {c.seq: (c, stage.prepare(c)) for c in chapters}
+    chs = {c.seq: c for c in chapters}
+    jobs = {seq: stage.prepare(c) for seq, c in chs.items()}
+    queue = deque(chs)
+    inflight: dict = {}
+    limit: UsageLimitError | None = None
 
     def work(job):
         reply = backend.complete(job.request)
         return stage.finish(job, reply, backend)
 
-    with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-        futs = {pool.submit(work, job): seq for seq, (_, job) in jobs.items()}
-        for f in as_completed(futs):
-            ch, job = jobs[futs[f]]
-            try:
-                out = f.result()
-            except ModelError as e:
-                stats.failed.append(f"{label(ch)}: {e}")
-                log(f"  FAILED {label(ch)}: {e}")
-                continue
-            _record(stage, job, out, batch_first=False)
-            stats.done += 1
-            stats.warnings += len(out.warnings)
-            note = f" ({len(out.warnings)} warning(s))" if out.warnings else ""
-            log(f"  {stage.name} {label(ch)} done{note}")
-    stage.after_run()
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+            while queue or inflight:
+                while queue and not limit and len(inflight) < max(1, concurrency):
+                    seq = queue.popleft()
+                    inflight[pool.submit(work, jobs[seq])] = seq
+                if inflight:
+                    done, _ = wait(inflight, return_when=FIRST_COMPLETED)
+                    for f in done:
+                        seq = inflight.pop(f)
+                        ch = chs[seq]
+                        try:
+                            out = f.result()
+                        except UsageLimitError as e:
+                            queue.appendleft(seq)
+                            if limit is None or (e.reset_at or 0) > (limit.reset_at or 0):
+                                limit = e
+                            continue
+                        except BackendSetupError:
+                            queue.clear()
+                            raise
+                        except ModelError as e:
+                            stats.failed.append(f"{label(ch)}: {e}")
+                            log(f"  FAILED {label(ch)}: {e}")
+                            continue
+                        _record(stage, jobs[seq], out, batch_first=False)
+                        stats.done += 1
+                        stats.warnings += len(out.warnings)
+                        note = f" ({len(out.warnings)} warning(s))" if out.warnings else ""
+                        log(f"  {stage.name} {label(ch)} done{note}")
+                if limit and not inflight:
+                    if not wait_on_limit:
+                        stats.stopped = (f"usage limit reached; {len(queue)} chapter(s) left "
+                                         f"pending ({limit})")
+                        log(f"  {stats.stopped}")
+                        break
+                    until = limit.reset_at or now() + DEFAULT_LIMIT_WAIT
+                    pause = max(60.0, until - now() + 60)
+                    log(f"  usage limit reached; waiting {pause / 60:.0f} min "
+                        f"(until about {time.strftime('%H:%M', time.localtime(now() + pause))}), "
+                        f"{len(queue)} chapter(s) to go")
+                    sleep(pause)
+                    stats.waits += 1
+                    limit = None
+                    # The glossary may have been edited during a long wait.
+                    for seq in queue:
+                        jobs[seq] = stage.prepare(chs[seq])
+    finally:
+        stage.after_run()
     return stats
 
 

@@ -18,7 +18,11 @@ class Config:
     db: str = "work/lotm.sqlite"
     models: dict[str, str] = field(default_factory=lambda: {r: "claude-opus-5-5" for r in ROLES})
     effort: dict[str, str] = field(default_factory=dict)
-    concurrency: int = 4
+    backend: str = "claude-code"   # claude-code (your Claude plan) | api (billed per token)
+    claude_bin: str = "claude"
+    call_timeout: int = 1800        # seconds per claude -p call
+    wait_on_limit: bool = True      # sleep through a plan usage limit and carry on
+    concurrency: int = 1
     context_chapters: int = 3
     repair_rounds: int = 2
     refusal_fallback: bool = True
@@ -49,11 +53,18 @@ def load(path: str = "project.toml") -> Config:
     cfg.db = book.get("db", cfg.db)
     cfg.models.update(data.get("models", {}))
     cfg.effort.update(data.get("effort", {}))
-    for k in ("concurrency", "context_chapters", "repair_rounds", "decide_batch_size"):
+    for k in ("concurrency", "context_chapters", "repair_rounds", "decide_batch_size",
+              "call_timeout"):
         if k in run:
             setattr(cfg, k, int(run[k]))
-    if "refusal_fallback" in run:
-        cfg.refusal_fallback = bool(run["refusal_fallback"])
+    for k in ("refusal_fallback", "wait_on_limit"):
+        if k in run:
+            setattr(cfg, k, bool(run[k]))
+    for k in ("backend", "claude_bin"):
+        if k in run:
+            setattr(cfg, k, str(run[k]))
+    if cfg.backend not in ("claude-code", "api"):
+        raise SystemExit(f'[run] backend must be "claude-code" or "api", not {cfg.backend!r}')
     unknown = set(cfg.models) - set(ROLES)
     if unknown:
         raise SystemExit(f"unknown model role(s) in [models]: {', '.join(sorted(unknown))}")

@@ -325,6 +325,25 @@ class TranslateStage(Stage):
                        effort=self.effort)
 
 
+def recheck_warnings(store: Store) -> int:
+    """Recompute the warnings saved with every translation under the current checks and
+    glossary, without asking the model; outputs keep their keys. Returns how many
+    chapters' warnings changed."""
+    matcher = active_matcher(store.terms())
+    rows = store.outputs("translate")
+    changed = 0
+    for ch in store.chapters(list(rows)):
+        data = json.loads(rows[ch.seq]["data"])
+        out = dict(enumerate(data["paras"]))
+        found = [str(i) for i in check_translation([ch.title] + ch.paras, out, matcher).issues]
+        found += [w for w in data.get("warnings", []) if w.startswith("translated without")]
+        if found != data.get("warnings", []):
+            data["warnings"] = found
+            store.update_output_data("translate", ch.seq, data)
+            changed += 1
+    return changed
+
+
 STAGES = {"extract": ExtractStage, "summarize": SummarizeStage, "translate": TranslateStage}
 
 

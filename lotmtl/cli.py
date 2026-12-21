@@ -209,7 +209,7 @@ def cmd_terms(args):
 
 
 TSV_FIELDS = ["zh", "en", "status", "category", "review", "freq", "note", "avoid",
-              "alternatives", "gloss"]
+              "alternatives", "gloss", "accept"]
 
 
 def dump_tsv(store: Store, path: str) -> int:
@@ -219,7 +219,8 @@ def dump_tsv(store: Store, path: str) -> int:
         w.writerow(TSV_FIELDS)
         for t in terms:
             w.writerow([t.zh, t.en or "", t.status, t.category, t.review, t.freq, t.note,
-                        " | ".join(t.avoid or []), " | ".join(t.alternatives or []), t.gloss])
+                        " | ".join(t.avoid or []), " | ".join(t.alternatives or []), t.gloss,
+                        " | ".join(t.accept or [])])
     return len(terms)
 
 
@@ -236,7 +237,10 @@ def load_tsv(store: Store, path: str, default_status: str = "confirmed") -> int:
             en = (r.get("en") or "").strip() or None
             t = store.term(zh) or Term(zh=zh, en=None, status="candidate")
             status = (r.get("status") or "").strip() or default_status
-            changed = en != t.en or status != t.status or (r.get("note") or "").strip() != t.note
+            accept = None if r.get("accept") is None else \
+                [a.strip() for a in r["accept"].split("|") if a.strip()]
+            changed = en != t.en or status != t.status or (r.get("note") or "").strip() != t.note \
+                or (accept is not None and accept != (t.accept or []))
             if not changed:
                 continue
             if t.en and en and en != t.en and t.en not in (t.avoid or []):
@@ -248,6 +252,8 @@ def load_tsv(store: Store, path: str, default_status: str = "confirmed") -> int:
             t.category = (r.get("category") or "").strip() or t.category
             extra_avoid = [a.strip() for a in (r.get("avoid") or "").split("|") if a.strip()]
             t.avoid = sorted(set((t.avoid or []) + extra_avoid))
+            if accept is not None:
+                t.accept = accept
             store.upsert_term(t)
             n += 1
     return n
@@ -302,6 +308,10 @@ def cmd_check(args):
         if len(omitted) > 2:
             print(f"    {len(omitted)} paragraphs omitted as author's notes: {omitted}")
     print(f"{clean} clean; {stale} out of date (re-run `translate` to redo just those)")
+    from .stages import recheck_warnings
+    n = recheck_warnings(store)
+    if n:
+        print(f"updated the saved warnings of {n} chapter(s) to match")
 
 
 def cmd_show(args):

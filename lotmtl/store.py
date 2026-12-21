@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS terms (
     status       TEXT NOT NULL,          -- candidate | decided | confirmed | seed | rejected
     note         TEXT NOT NULL DEFAULT '',   -- shown to the translator with the term
     avoid        TEXT NOT NULL DEFAULT '[]', -- JSON list of renderings that must not appear
+    accept       TEXT NOT NULL DEFAULT '[]', -- JSON list of other forms the check accepts (pence)
     alternatives TEXT NOT NULL DEFAULT '[]',
     gloss        TEXT NOT NULL DEFAULT '',   -- what the extractor said it is
     reasoning    TEXT NOT NULL DEFAULT '',
@@ -98,6 +99,7 @@ class Term:
     freq: int = 0
     chapters: int = 0
     first_seq: int | None = None
+    accept: list[str] | None = None   # other forms that count as the rendering (penny: pence)
 
     @classmethod
     def from_row(cls, r: sqlite3.Row) -> "Term":
@@ -106,7 +108,7 @@ class Term:
             note=r["note"], avoid=json.loads(r["avoid"]),
             alternatives=json.loads(r["alternatives"]), gloss=r["gloss"],
             reasoning=r["reasoning"], review=r["review"], freq=r["freq"],
-            chapters=r["chapters"], first_seq=r["first_seq"],
+            chapters=r["chapters"], first_seq=r["first_seq"], accept=json.loads(r["accept"]),
         )
 
 
@@ -117,6 +119,11 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        # Stores made before a column existed get it added.
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(terms)")}
+        if "accept" not in cols:
+            self.conn.execute("ALTER TABLE terms ADD COLUMN accept TEXT NOT NULL DEFAULT '[]'")
+            self.conn.commit()
         self._lock = threading.RLock()
 
     @contextmanager
@@ -195,18 +202,20 @@ class Store:
         with self.tx() as c:
             c.execute(
                 """INSERT INTO terms (zh, en, category, status, note, avoid, alternatives, gloss,
-                                      reasoning, review, freq, chapters, first_seq, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))
+                                      reasoning, review, freq, chapters, first_seq, accept, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))
                    ON CONFLICT(zh) DO UPDATE SET
                      en=excluded.en, category=excluded.category, status=excluded.status,
                      note=excluded.note, avoid=excluded.avoid, alternatives=excluded.alternatives,
+                     accept=excluded.accept,
                      gloss=excluded.gloss, reasoning=excluded.reasoning, review=excluded.review,
                      freq=excluded.freq, chapters=excluded.chapters, first_seq=excluded.first_seq,
                      updated_at=datetime('now')""",
                 (t.zh, t.en, t.category, t.status, t.note,
                  json.dumps(t.avoid or [], ensure_ascii=False),
                  json.dumps(t.alternatives or [], ensure_ascii=False),
-                 t.gloss, t.reasoning, t.review, t.freq, t.chapters, t.first_seq),
+                 t.gloss, t.reasoning, t.review, t.freq, t.chapters, t.first_seq,
+                 json.dumps(t.accept or [], ensure_ascii=False)),
             )
 
     # --- outputs --------------------------------------------------------------
@@ -230,6 +239,12 @@ class Store:
                      model=excluded.model, usage=excluded.usage, created_at=datetime('now')""",
                 (stage, seq, key, json.dumps(data, ensure_ascii=False), model, json.dumps(usage)),
             )
+
+    def update_output_data(self, stage: str, seq: int, data) -> None:
+        """Rewrite an output's data in place, keeping its key (so it stays current)."""
+        with self.tx() as c:
+            c.execute("UPDATE outputs SET data=? WHERE stage=? AND seq=?",
+                      (json.dumps(data, ensure_ascii=False), stage, seq))
 
     def log_usage(self, stage: str, model: str, usage: dict, batch: bool) -> None:
         with self.tx() as c:

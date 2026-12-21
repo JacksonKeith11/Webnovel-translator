@@ -69,6 +69,10 @@ class Check:
         return sorted({i.para for i in src if i.kind != "extra"})
 
 
+# Bump when the checks change, so a caller can recompute saved warnings (stages.recheck_warnings).
+CHECK_VERSION = "check-2"
+
+
 def check_translation(source: list[str], out: dict[int, str], matcher: Matcher,
                       dups: list[int] | None = None) -> Check:
     """Check a parsed translation against its source paragraphs (index 0 = title)."""
@@ -96,9 +100,9 @@ def check_translation(source: list[str], out: dict[int, str], matcher: Matcher,
             # sees them with their note, but they can't be checked mechanically.
             if t.status == "rejected" or not t.en or t.category == "contextual":
                 continue
-            if not english_present(t.en, en):
+            if not english_present(t.en, en, t.accept):
                 c.issues.append(Issue(n, "term", f"source has {t.zh}, which must be rendered "
-                                                 f"{t.en!r}", False))
+                                                 f"{t.en!r} (in any grammatical form)", False))
             for bad in t.avoid or []:
                 if english_present(bad, en):
                     c.issues.append(Issue(n, "avoid", f"{bad!r} must not be used for {t.zh}; "

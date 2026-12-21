@@ -23,7 +23,7 @@ machine translation breaks.
 | A full name drifts from its parts (Klein Moretti vs. Moretti) | A dotted name is **composed from its decided parts** (克莱恩 + 莫雷蒂 → Klein Moretti), and `terms check` flags any mismatch. |
 | 愚者 is counted inside 不属于这个时代的愚者 | Terms are matched **leftmost-longest without overlap**, so a stretch of text counts once. A rejected longer phrase shields the shorter term inside it. |
 | Paragraphs get skipped, merged or cut off, and nobody notices | Paragraphs go in **numbered** and must come back one for one. Missing, extra or duplicate paragraphs are exact checks, not length guesses. A side-by-side bilingual edition comes free. |
-| A model leaves Chinese in, or misses a glossary term | Every reply is **checked**: Chinese left over, empty paragraphs, required renderings missing, retired renderings used. **Only the broken paragraphs** are re-translated, with the English around them for continuity. A reply with a paragraph number past the end, which usually means one paragraph was split and the rest shifted, gets one full retry instead, since no single-paragraph fix can realign it. A chapter that can't be fixed is never saved half-done. |
+| A model leaves Chinese in, or misses a glossary term | Every reply is **checked**: Chinese left over, empty paragraphs, required renderings missing (in any grammatical form: "Beyonders" and "pence" count for Beyonder and penny, and an entry can list other accepted forms), retired renderings used. **Only the broken paragraphs** are re-translated, with the English around them for continuity. A reply with a paragraph number past the end, which usually means one paragraph was split and the rest shifted, gets one full retry instead, since no single-paragraph fix can realign it. A chapter that can't be fixed is never saved half-done. |
 | Callbacks, running jokes and scene state get lost between chapters | Each chapter is translated with **recaps of the chapters just before it**. The recaps are written chapter by chapter, independently, so they can run in parallel and in batches, unlike a rolling summary that has to run in sequence. |
 | Fixing one name means re-running the whole book | Every output is saved under a **content key** (source + the glossary entries it uses + prompt version + model + effort). Change a rendering and only the chapters that contain it become pending. Recaps aren't part of the translation key, so a reworded recap doesn't trigger re-translation. |
 | A full book takes a lot of usage | On a plan, a run **paces itself through usage limits**: when one is hit, the chapter goes back in the queue and the run sleeps until the reset, then carries on (or stops, with `--no-wait`, and resumes when you rerun it). On the API, every stage can run as a **Message Batch** at half price. `estimate` sizes a run before you start, and it switches to measured numbers once some chapters have run. |
@@ -72,7 +72,9 @@ ingest → extract → decide → (you review) → summarize → translate → c
 3. **review**: you set the canon. Set any rendering with `lotmtl terms set 源 "English"`, or
    export the glossary to a spreadsheet and import it back with `lotmtl terms export
    glossary.tsv` / `lotmtl terms import glossary.tsv`. When you change a rendering, the old one
-   goes on an avoid list, so leftovers get caught.
+   goes on an avoid list, so leftovers get caught. The spreadsheet's `accept` column lists other
+   forms the check should count (`pence` for penny), separated by `|`; `lotmtl check` then
+   refreshes the saved warnings without translating anything again.
 4. **summarize**: writes a short English recap of every chapter, used as context for the
    chapters after it.
 5. **translate**: translates each chapter as numbered paragraphs, using the glossary entries it

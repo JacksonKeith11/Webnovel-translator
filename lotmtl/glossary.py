@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 
 from .store import Term
 from .textutil import NAME_DOTS
@@ -85,12 +86,96 @@ def glossary_fingerprint(hits: list[Hit]) -> list:
     return sorted((h.term.zh, h.term.en, h.term.note) for h in enforced(hits))
 
 
-def english_present(en: str, text: str) -> bool:
-    """Whether a required rendering appears in English text. Case-insensitive, and
-    a leading "The" is optional so "the Fool" and "The Fool" both count."""
-    pattern = re.escape(en.strip())
-    pattern = re.sub(r"^(?i:the)\\ ", "(?:the )?", pattern)
-    return re.search(rf"(?<![A-Za-z]){pattern}(?![A-Za-z])", text, re.IGNORECASE) is not None
+# Forms that no suffix rule gives, both ways round.
+IRREGULAR = {
+    "penny": ["pence", "pennies"], "man": ["men"], "woman": ["women"], "child": ["children"],
+    "person": ["people", "persons"], "foot": ["feet"], "tooth": ["teeth"], "mouse": ["mice"],
+    "goose": ["geese"], "die": ["dice"], "ox": ["oxen"], "louse": ["lice"],
+    "lose": ["lost"], "fall": ["fell", "fallen"], "break": ["broke", "broken"],
+    "take": ["took", "taken"], "give": ["gave", "given"], "bind": ["bound"], "find": ["found"],
+    "lead": ["led"], "hold": ["held"], "steal": ["stole", "stolen"], "rise": ["rose", "risen"],
+    "fight": ["fought"], "fly": ["flew", "flown"], "see": ["saw", "seen"], "speak": ["spoke", "spoken"],
+    "awaken": ["awoke"], "go": ["went", "gone"], "seek": ["sought"], "bring": ["brought"],
+}
+_BACK = {f: base for base, forms in IRREGULAR.items() for f in forms}
+NUMBERS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
+_VOWELS = "aeiou"
+
+
+def _bases(w: str) -> set[str]:
+    """The word itself and the forms it may have come from (Beyonders -> Beyonder,
+    pennies -> penny, losing -> lose, lost -> lose)."""
+    out = {w}
+    if w in _BACK:
+        out.add(_BACK[w])
+    if len(w) > 3:
+        if w.endswith("ies"):
+            out.add(w[:-3] + "y")
+        if w.endswith("ves"):
+            out |= {w[:-3] + "f", w[:-3] + "fe"}
+        if w.endswith("es"):
+            out.add(w[:-2])
+        if w.endswith("s") and not w.endswith("ss"):
+            out.add(w[:-1])
+        for end in ("ing", "ed"):
+            if w.endswith(end) and len(w) - len(end) >= 2:
+                stem = w[:-len(end)]
+                out |= {stem, stem + "e"}
+                if len(stem) > 2 and stem[-1] == stem[-2]:   # stopping -> stop
+                    out.add(stem[:-1])
+    return out
+
+
+def _forms(base: str) -> set[str]:
+    """A base word in the forms English grammar puts it in."""
+    out = {base, base + "s", base + "es", base + "ed", base + "d", base + "ing"}
+    out |= set(IRREGULAR.get(base, ()))
+    if base.endswith("y") and len(base) > 2 and base[-2] not in _VOWELS:
+        out |= {base[:-1] + "ies", base[:-1] + "ied"}
+    if base.endswith("f"):
+        out.add(base[:-1] + "ves")
+    if base.endswith("fe"):
+        out.add(base[:-2] + "ves")
+    if base.endswith("e"):
+        out.add(base[:-1] + "ing")
+    if len(base) > 2 and base[-1] not in _VOWELS + "wxy" and base[-2] in _VOWELS \
+            and base[-3] not in _VOWELS:
+        out |= {base + base[-1] + "ing", base + base[-1] + "ed"}   # stop -> stopping
+    return out
+
+
+def _word_pattern(word: str) -> str:
+    w = word.lower()
+    if w.isdigit() and int(w) < len(NUMBERS):
+        return f"(?:{w}|{NUMBERS[int(w)]})"
+    if w in NUMBERS:
+        return f"(?:{w}|{NUMBERS.index(w)})"
+    if not w.isalpha():
+        return re.escape(w)
+    forms = set()
+    for b in _bases(w):
+        forms |= _forms(b)
+    return "(?:" + "|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True)) + ")"
+
+
+@lru_cache(maxsize=8192)
+def rendering_pattern(en: str) -> str:
+    """A regex for a rendering in any grammatical form: each word may be inflected
+    (Beyonder/Beyonders, penny/pennies, losing/lost control, Sequence 7/Seven), words
+    may be joined by spaces or hyphens, and a leading "The" is optional."""
+    words = re.findall(r"[A-Za-z]+|\d+|[^A-Za-z\d\s-]+", en.strip())
+    lead = ""
+    if len(words) > 1 and words[0].lower() == "the":
+        lead, words = "(?:the\\s+)?", words[1:]
+    body = r"[\s-]*".join(_word_pattern(w) for w in words)
+    return rf"(?<![A-Za-z]){lead}{body}(?![A-Za-z])"
+
+
+def english_present(en: str, text: str, also=()) -> bool:
+    """Whether a required rendering (or one of the other forms accepted for it) appears in
+    English text, in any grammatical form. Case-insensitive."""
+    return any(re.search(rendering_pattern(r), text, re.IGNORECASE)
+               for r in (en, *(also or ())) if r and r.strip())
 
 
 def split_dotted(zh: str) -> list[str] | None:

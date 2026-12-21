@@ -147,6 +147,45 @@ def test_extra_paragraph_twice_fails(cfg, store):
     assert len(fake.requests) == 2 and store.output("translate", 1) is None
 
 
+def test_recheck_warnings_without_the_model(cfg, store):
+    fake = FakeBackend(handler)
+    run_direct(make_stage("translate", cfg, store), store.chapters([1]), fake, log=lambda *a: None)
+    data = store.output_data("translate", 1)
+    data["warnings"] = ["[2] term: an old warning", "translated without 1 earlier recap(s)"]
+    store.update_output_data("translate", 1, data)
+    from lotmtl.stages import recheck_warnings
+    calls = len(fake.requests)
+    assert recheck_warnings(store) == 1 and len(fake.requests) == calls
+    assert store.output_data("translate", 1)["warnings"] == ["translated without 1 earlier recap(s)"]
+    tr = make_stage("translate", cfg, store)
+    assert tr.pending(store.chapters([1])) == []        # still current: no retranslation
+    # Accepted forms aren't part of the key either.
+    t = store.term("灰港")
+    t.accept = ["Greyport"]
+    store.upsert_term(t)
+    assert store.term("灰港").accept == ["Greyport"]
+    assert make_stage("translate", cfg, store).pending(store.chapters([1])) == []
+
+
+def test_old_store_gets_new_columns(tmp_path):
+    import sqlite3
+
+    from lotmtl.store import Store
+    path = str(tmp_path / "old.sqlite")
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE terms (zh TEXT PRIMARY KEY, en TEXT, category TEXT NOT NULL DEFAULT 'other', "
+                "status TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', avoid TEXT NOT NULL DEFAULT '[]', "
+                "alternatives TEXT NOT NULL DEFAULT '[]', gloss TEXT NOT NULL DEFAULT '', "
+                "reasoning TEXT NOT NULL DEFAULT '', review INTEGER NOT NULL DEFAULT 0, "
+                "freq INTEGER NOT NULL DEFAULT 0, chapters INTEGER NOT NULL DEFAULT 0, first_seq INTEGER, "
+                "updated_at TEXT NOT NULL DEFAULT (datetime('now')))")
+    con.execute("INSERT INTO terms (zh, en, status) VALUES ('便士', 'penny', 'decided')")
+    con.commit()
+    con.close()
+    s = Store(path)
+    assert s.term("便士").accept == []
+
+
 def test_glossary_change_makes_only_affected_chapters_stale(cfg, store):
     fake = FakeBackend(handler)
     tr = make_stage("translate", cfg, store)

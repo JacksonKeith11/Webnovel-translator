@@ -27,6 +27,22 @@ def test_english_present():
     assert english_present("Kingdom of Loen", "the kingdom of loen")
 
 
+def test_english_present_any_grammatical_form():
+    for en, text in [("Beyonder", "two Beyonders came"), ("penny", "five pence"),
+                     ("penny", "a few pennies"), ("copper penny", "ten copper pence"),
+                     ("Nighthawks", "he was a Nighthawk"), ("losing control", "he lost control"),
+                     ("losing control", "they lose control"), ("Sequence 7", "a Sequence Seven"),
+                     ("Demonic Wolf", "the Demonic Wolves"), ("Elf", "elves and giants"),
+                     ("high-pressure steam gun", "a high pressure steam gun"),
+                     ("Mystery Pryer", "Mystery Pryers")]:
+        assert english_present(en, text), (en, text)
+    # A different word, or a longer one, is still a miss.
+    for en, text in [("Tingen City", "in Tingen"), ("Seer", "a Diviner"), ("Klein", "Kleine"),
+                     ("Giant", "gigantic"), ("Dragon", "Dragonfly")]:
+        assert not english_present(en, text), (en, text)
+    assert english_present("spirituality", "his intuition", also=["intuition"])
+
+
 def test_consistency():
     terms = [T("艾伦", "Allen"), T("格雷", "Gray"), T("艾伦.格雷", "Alan Gray"),
              T("艾伦·格雷", "Allen Gray"), T("灰港", "Ashport"), T("灰色港口", "Ashport")]

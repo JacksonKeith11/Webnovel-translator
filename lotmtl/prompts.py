@@ -93,7 +93,9 @@ the other fields may be brief.
 2. reasoning: one or two sentences on what it is and what the rendering must carry. Write this before \
 choosing.
 3. alternatives: two to four real candidate renderings.
-4. en: the one rendering to use.
+4. en: the one rendering to use, in its dictionary form (a singular noun, a plain verb: "lose \
+control", not "losing control"), unless the name itself is plural (Nighthawks). The translator \
+inflects it as each sentence needs.
 5. note: what the translator needs to know when the term shows up, in a short phrase (who or what it \
 is, whose alias it is, when the word is a title rather than an ordinary word). Empty if nothing.
 6. review: 1 to 5, how much a person should check this choice (1: obvious, such as a common Western \
@@ -181,7 +183,9 @@ never drop an action, image, line of dialogue or piece of information. Add nothi
 - Sound effects become English ones (啪! → Thud!), on their own line as in the source.
 
 NAMES AND TERMS
-- The GLOSSARY lists required renderings. Use each one exactly, every time, including capitalisation. \
+- The GLOSSARY lists required renderings. Use each one every time, with its capitalisation, in \
+whatever grammatical form the sentence needs (plural, possessive, another tense: Beyonders, lost \
+control), but never a synonym, a shortening or a rewording. \
 Read the notes: they say who or what a term is, and when a common word is being used as a title.
 - A name not in the glossary: if it is a transliterated Western name, write the Western spelling it is \
 sounding out; if it is a Chinese name, use pinyin; if it has meaning, translate it. Be consistent with \

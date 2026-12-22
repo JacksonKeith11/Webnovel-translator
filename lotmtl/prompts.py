@@ -96,11 +96,12 @@ choosing.
 4. en: the one rendering to use, in its dictionary form (a singular noun, a plain verb: "lose \
 control", not "losing control"), unless the name itself is plural (Nighthawks). The translator \
 inflects it as each sentence needs.
-5. contextual: true if the same string is also an ordinary word that the book uses, or is likely to \
-use, in its ordinary sense (观众: the Sequence Spectator, or just an audience; 途径: a Beyonder pathway, \
-or just a way of doing something). The rendering is then required only where the text means the name or \
-title. False for a term that always means the same thing. The snippets come from across the whole book, \
-so read them all before deciding.
+5. contextual: true only if the string is also an ordinary word whose ordinary sense needs different \
+English from your rendering (观众 = Spectator, but a theater's 观众 are its audience; 途径 = pathway, but \
+别的途径 is "other ways"). The rendering is then not insisted on, so set it only when insisting would \
+force a wrong word. False when the same English serves both senses, capitals and number aside (水手 = \
+Sailor or a sailor, 巨人 = Giant or a giant), and for places, organizations and coined terms. The snippets \
+come from across the whole book, so read them all before deciding.
 6. note: what the translator needs to know when the term shows up, in a short phrase (who or what it \
 is, whose alias it is, when the word is a title rather than an ordinary word). Empty if nothing.
 7. review: 1 to 5, how much a person should check this choice (1: obvious, such as a common Western \
@@ -169,9 +170,12 @@ string appears, which goes wrong when the string is also an ordinary word: 观�
 but also just an audience; 途径 is a Beyonder pathway, but also just a way of doing something. A term's \
 note often says so.
 
-List, in `contextual`, the Chinese of every term that is also an ordinary word the novel uses, or is \
-likely to use, in its ordinary sense. Leave out names, terms coined for the book, and words that always \
-mean the same thing here. Copy each exactly.
+List, in `contextual`, the Chinese of every term where the novel is likely to use the same string in an \
+ordinary sense that needs a different English word. For each term, ask: in its ordinary sense, would \
+this rendering be wrong? Only then list it. Being an ordinary word is not enough: 水手 = Sailor and \
+巨人 = Giant serve both senses (capitals and number don't matter), so leave them out. Leave out names, \
+places, organizations, jobs and coined terms, which mean one thing here. Listing a term means it is no \
+longer held consistent, so expect the list to be short. Copy each exactly.
 """
 
 CONTEXTUAL_SCHEMA = {

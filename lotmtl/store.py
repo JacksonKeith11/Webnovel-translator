@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS terms (
     freq         INTEGER NOT NULL DEFAULT 0, -- occurrences in extracted chapters
     chapters     INTEGER NOT NULL DEFAULT 0, -- extracted chapters it appears in
     first_seq    INTEGER,
+    version      TEXT NOT NULL DEFAULT '',   -- DECIDE_VERSION of the model's decision
     updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -65,6 +66,11 @@ CREATE TABLE IF NOT EXISTS batches (
     items      TEXT NOT NULL,            -- JSON {custom_id: {"seq": n, "key": k}}
     status     TEXT NOT NULL DEFAULT 'submitted',  -- submitted | collected
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS meta (
+    name  TEXT PRIMARY KEY,
+    value TEXT NOT NULL                  -- JSON
 );
 
 CREATE TABLE IF NOT EXISTS usage_log (
@@ -100,6 +106,7 @@ class Term:
     chapters: int = 0
     first_seq: int | None = None
     accept: list[str] | None = None   # other forms that count as the rendering (penny: pence)
+    version: str = ""
 
     @classmethod
     def from_row(cls, r: sqlite3.Row) -> "Term":
@@ -109,6 +116,7 @@ class Term:
             alternatives=json.loads(r["alternatives"]), gloss=r["gloss"],
             reasoning=r["reasoning"], review=r["review"], freq=r["freq"],
             chapters=r["chapters"], first_seq=r["first_seq"], accept=json.loads(r["accept"]),
+            version=r["version"],
         )
 
 
@@ -123,8 +131,11 @@ class Store:
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(terms)")}
         if "accept" not in cols:
             self.conn.execute("ALTER TABLE terms ADD COLUMN accept TEXT NOT NULL DEFAULT '[]'")
-            self.conn.commit()
+        if "version" not in cols:
+            self.conn.execute("ALTER TABLE terms ADD COLUMN version TEXT NOT NULL DEFAULT ''")
+        self.conn.commit()
         self._lock = threading.RLock()
+        self._binding = None
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
@@ -143,6 +154,7 @@ class Store:
     # --- chapters -------------------------------------------------------------
 
     def replace_chapters(self, chapters: list[Chapter]) -> None:
+        self._binding = None
         with self.tx() as c:
             c.execute("DELETE FROM chapters")
             c.executemany(
@@ -167,6 +179,15 @@ class Store:
             wanted = set(seqs)
             out = [c for c in out if c.seq in wanted]
         return out
+
+    @property
+    def binding(self):
+        """The book's word-boundary statistics (glossary.Binding), built once per store:
+        a second or two for a book of four million characters."""
+        if self._binding is None:
+            from .glossary import Binding   # glossary imports Term from here
+            self._binding = Binding("\n".join(c.title + "\n" + c.text for c in self.chapters()))
+        return self._binding
 
     @staticmethod
     def _chapter(r: sqlite3.Row) -> Chapter:
@@ -202,12 +223,12 @@ class Store:
         with self.tx() as c:
             c.execute(
                 """INSERT INTO terms (zh, en, category, status, note, avoid, alternatives, gloss,
-                                      reasoning, review, freq, chapters, first_seq, accept, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))
+                                      reasoning, review, freq, chapters, first_seq, accept, version, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))
                    ON CONFLICT(zh) DO UPDATE SET
                      en=excluded.en, category=excluded.category, status=excluded.status,
                      note=excluded.note, avoid=excluded.avoid, alternatives=excluded.alternatives,
-                     accept=excluded.accept,
+                     accept=excluded.accept, version=excluded.version,
                      gloss=excluded.gloss, reasoning=excluded.reasoning, review=excluded.review,
                      freq=excluded.freq, chapters=excluded.chapters, first_seq=excluded.first_seq,
                      updated_at=datetime('now')""",
@@ -215,8 +236,24 @@ class Store:
                  json.dumps(t.avoid or [], ensure_ascii=False),
                  json.dumps(t.alternatives or [], ensure_ascii=False),
                  t.gloss, t.reasoning, t.review, t.freq, t.chapters, t.first_seq,
-                 json.dumps(t.accept or [], ensure_ascii=False)),
+                 json.dumps(t.accept or [], ensure_ascii=False), t.version),
             )
+
+    def delete_term(self, zh: str) -> None:
+        with self.tx() as c:
+            c.execute("DELETE FROM terms WHERE zh=?", (zh,))
+
+    # --- meta -----------------------------------------------------------------
+
+    def meta(self, name: str, default=None):
+        rows = self.q("SELECT value FROM meta WHERE name=?", (name,))
+        return json.loads(rows[0]["value"]) if rows else default
+
+    def set_meta(self, name: str, value) -> None:
+        with self.tx() as c:
+            c.execute("INSERT INTO meta (name, value) VALUES (?,?)"
+                      " ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                      (name, json.dumps(value, ensure_ascii=False)))
 
     # --- outputs --------------------------------------------------------------
 

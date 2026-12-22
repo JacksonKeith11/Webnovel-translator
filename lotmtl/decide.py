@@ -7,11 +7,11 @@ glossary grows past anything that would fit in one prompt.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import prompts
 from .config import Config
-from .glossary import composed_name, split_dotted
+from .glossary import CONTEXTUAL, clean_zh, composed_name, shared_renderings, split_dotted
 from .llm import Backend, Request
 from .store import TERM_ACTIVE, TERM_LOCKED, Store, Term
 
@@ -25,17 +25,16 @@ class DecideStats:
 
 
 def snippets(zh: str, texts: list[tuple[int, str]], first_seq: int | None,
-             n: int = 2, width: int = 40) -> list[str]:
+             n: int = 4, width: int = 40) -> list[str]:
+    """A term in use: its first appearance, then others spread evenly over the rest of the
+    book, since a word's first uses can all be the ordinary one, or all the special one."""
+    where = [text for seq, text in texts if not (first_seq and seq < first_seq) and zh in text]
+    if len(where) > n:
+        where = [where[round(i * (len(where) - 1) / (n - 1))] for i in range(n)]
     out = []
-    for seq, text in texts:
-        if first_seq and seq < first_seq:
-            continue
+    for text in where:
         i = text.find(zh)
-        if i >= 0:
-            s = text[max(0, i - width): i + len(zh) + width].replace("\n", " ")
-            out.append(s)
-            if len(out) >= n:
-                break
+        out.append(text[max(0, i - width): i + len(zh) + width].replace("\n", " "))
     return out
 
 
@@ -54,7 +53,7 @@ def related(t: Term, decided: dict[str, Term], limit: int = 12) -> list[Term]:
 
 
 def build_request(cfg: Config, batch: list[Term], decided: dict[str, Term],
-                  texts: list[tuple[int, str]]) -> Request:
+                  texts: list[tuple[int, str]], ask: str = "") -> Request:
     blocks, rel_seen, rel_lines = [], set(), []
     for t in batch:
         lines = [f"- {t.zh}  (occurs {t.freq}× in {t.chapters} chapter(s); extractor says: "
@@ -69,7 +68,7 @@ def build_request(cfg: Config, batch: list[Term], decided: dict[str, Term],
             if d.zh not in rel_seen:
                 rel_seen.add(d.zh)
                 rel_lines.append(f"{d.zh} = {d.en}" + (f"  — {d.note}" if d.note else ""))
-    user = ("ALREADY DECIDED, RELATED TO THESE CANDIDATES:\n"
+    user = ((ask + "\n\n" if ask else "") + "ALREADY DECIDED, RELATED TO THESE CANDIDATES:\n"
             + ("\n".join(rel_lines) or "(none)")
             + "\n\nCANDIDATES:\n" + "\n".join(blocks)
             + "\n\nReturn one decision for every candidate, with zh copied exactly.")
@@ -95,7 +94,8 @@ def apply_decisions(store: Store, batch: list[Term], result: dict,
         else:
             t.status = "decided"
             t.en = d.get("en", "").strip() or None
-            t.category = d.get("category") or t.category
+            t.category = CONTEXTUAL if d.get("contextual") else d.get("category") or t.category
+            t.version = prompts.DECIDE_VERSION
             t.note = d.get("note", "").strip()
             t.review = max(1, min(5, int(d.get("review", 3))))
             # A full name follows its parts. The model is told so, but this makes
@@ -150,3 +150,106 @@ def decide(cfg: Config, store: Store, backend: Backend, limit: int | None = None
             + f"; {len(rest)} to go")
         queue = rest
     return stats
+
+
+# --------------------------------------------------------------------- audit
+
+
+@dataclass
+class Audit:
+    renamed: list[str] = field(default_factory=list)      # what changed, for a log
+    contextual: list[str] = field(default_factory=list)   # terms found to be ordinary words too
+    settled: int = 0                                      # shared renderings looked at
+
+
+def tidy(store: Store) -> list[str]:
+    """Fixes to the model's own decisions that need no model: sentence punctuation caught at
+    the end of a term, and full names whose parts have since been given another rendering."""
+    changed = []
+    for t in store.terms(["decided", "candidate"]):
+        zh = clean_zh(t.zh)
+        if zh != t.zh:
+            store.delete_term(t.zh)
+            if len(zh) >= 2 and store.term(zh) is None:
+                old, t.zh = t.zh, zh
+                t.en = t.en.rstrip(".,;:!? ") if t.en else t.en
+                store.upsert_term(t)
+                changed.append(f"{old} is now {zh}")
+    active = {t.zh: t for t in store.terms(TERM_ACTIVE) if t.en}
+    for t in active.values():
+        composed = composed_name(t.zh, active)
+        if t.status == "decided" and composed and composed != t.en:
+            changed.append(f"{t.zh}: {t.en} is now {composed}")
+            t.en = composed
+            store.upsert_term(t)
+    return changed
+
+
+def flag_contextual(cfg: Config, store: Store, backend: Backend, size: int = 200) -> list[str]:
+    """Ask which terms decided under an older prompt are ordinary words as well. New
+    decisions say so themselves; this brings older ones up to date, once."""
+    old = [t for t in store.terms(["decided"]) if t.en and t.version != prompts.DECIDE_VERSION]
+    found = []
+    for i in range(0, len(old), size):
+        batch = old[i:i + size]
+        user = "TERMS:\n" + "\n".join(
+            f"{t.zh} = {t.en}  [{t.category}]" + (f"  — {t.note}" if t.note else "") for t in batch)
+        reply = backend.complete(Request(cfg.model("decide"), prompts.CONTEXTUAL_SYSTEM, user,
+                                         max_tokens=8000, effort=cfg.effort.get("decide"),
+                                         schema=prompts.CONTEXTUAL_SCHEMA))
+        store.log_usage("decide", reply.model, reply.usage, batch=False)
+        ordinary = set(reply.json().get("contextual", []))
+        for t in batch:
+            if t.zh in ordinary and t.category != CONTEXTUAL:
+                t.category = CONTEXTUAL
+                found.append(t.zh)
+            t.version = prompts.DECIDE_VERSION
+            store.upsert_term(t)
+    return found
+
+
+def settle_shared(cfg: Config, store: Store, backend: Backend) -> tuple[int, list[str]]:
+    """Have the model look again at terms that share one rendering. The most used one, and
+    any set by a person, keep theirs; the others may keep it too if they name the same
+    thing. Each group is asked about once. Returns (groups looked at, changes)."""
+    settled = {tuple(g) for g in store.meta("shared_settled", [])}
+    groups = []
+    for group in shared_renderings(store.terms()):
+        sig = tuple(sorted(t.zh for t in group) + [group[0].en.lower()])
+        ours = [t for t in group[1:] if t.status == "decided"]
+        if ours and sig not in settled:
+            groups.append((sig, group, ours))
+    changed: list[str] = []
+    if not groups:
+        return 0, changed
+    texts = [(c.seq, c.title + "\n" + c.text) for c in store.chapters()]
+    size = max(1, cfg.decide_batch_size // 2)
+    for i in range(0, len(groups), size):
+        part = groups[i:i + size]
+        batch = [t for _, _, ours in part for t in ours]
+        before = {t.zh: t.en for t in batch}
+        decided = {t.zh: t for t in store.terms(TERM_ACTIVE) if t.en and t.zh not in before}
+        ask = prompts.SHARED_NOTE + "\n" + "\n".join(
+            f"- {', '.join(t.zh for t in ours)} now render(s) as {group[0].en!r}, the same as "
+            + ", ".join(t.zh + (f" ({t.note})" if t.note else "") for t in group if t not in ours)
+            for _, group, ours in part)
+        reply = backend.complete(build_request(cfg, batch, decided, texts, ask))
+        store.log_usage("decide", reply.model, reply.usage, batch=False)
+        apply_decisions(store, batch, reply.json(), decided, DecideStats())
+        for t in batch:
+            now = store.term(t.zh)
+            if now.en != before[t.zh]:
+                changed.append(f"{t.zh}: {before[t.zh]} is now {now.en or 'not a term'}")
+        settled |= {sig for sig, _, _ in part}
+        store.set_meta("shared_settled", sorted(settled))
+    return len(groups), changed
+
+
+def audit(cfg: Config, store: Store, backend: Backend) -> Audit:
+    """Look over the glossary as a whole. Cheap to call again: with nothing new to look at
+    it sends no requests."""
+    a = Audit(renamed=tidy(store))
+    a.contextual = flag_contextual(cfg, store, backend)
+    a.settled, changed = settle_shared(cfg, store, backend)
+    a.renamed += changed
+    return a

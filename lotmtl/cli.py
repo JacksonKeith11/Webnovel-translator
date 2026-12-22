@@ -9,16 +9,17 @@ import sys
 
 from . import config as config_mod
 from .config import Config
-from .decide import decide
+from .decide import audit, decide
 from .epub_in import classify, numbering_problems, read_epub
 from .estimate import PRICES, estimate
 from .export import write_epub
 from .glossary import active_matcher, consistency_problems
 from .llm import BackendSetupError, ModelError, Request, UsageLimitError
+from .mend import mend
 from .runner import collect, run_direct, submit_batch
 from .stages import label, make_stage
 from .store import TERM_ACTIVE, Store, Term
-from .validate import OMIT, check_translation, length_outliers
+from .validate import check_translation, length_outliers
 
 SEED = os.path.join(os.path.dirname(__file__), "seeds", "lotm-seed.tsv")
 
@@ -86,6 +87,7 @@ def cmd_ingest(args):
     chapters = classify(read_epub(args.epub))
     if store.chapters(kinds=("chapter", "extra", "note")) and not args.replace:
         sys.exit("the store already has chapters; pass --replace to load this EPUB over them")
+    fixed = mend(chapters)
     store.replace_chapters(chapters)
     kinds = {k: sum(1 for c in chapters if c.kind == k) for k in ("chapter", "extra", "note")}
     chars = sum(len(c.text) for c in chapters if c.kind != "note")
@@ -93,6 +95,10 @@ def cmd_ingest(args):
           f"(skipped); {chars:,} characters to translate")
     print(f"{sum(len(c.stripped) for c in chapters)} author postscript paragraph(s) removed "
           f"from {sum(1 for c in chapters if c.stripped)} chapter(s)")
+    if fixed.lost or fixed.garbled:
+        print(f"the file is damaged: {fixed.lost} lost character(s) marked □, and "
+              f"{len(fixed.garbled)} garbled paragraph(s) partly recovered; a cleaner EPUB would "
+              "translate better")
     for p in numbering_problems(chapters):
         print(f"  note: {p}")
 
@@ -151,10 +157,12 @@ def cmd_decide(args):
     cfg, store = _open(args)
     pending = [t for t in store.terms(["candidate"]) if t.freq >= args.min_freq]
     print(f"{len(pending)} candidate(s) with at least {args.min_freq} occurrence(s)")
-    if not pending or args.dry_run:
+    if args.dry_run:
         return
     try:
-        stats = decide(cfg, store, _backend(cfg), limit=args.limit, min_freq=args.min_freq)
+        backend = _backend(cfg)
+        stats = decide(cfg, store, backend, limit=args.limit, min_freq=args.min_freq)
+        looked = audit(cfg, store, backend)
     except UsageLimitError as e:
         sys.exit(f"usage limit reached ({e}); decisions so far are saved. "
                  "Run `lotmtl decide` again after the reset to continue.")
@@ -162,6 +170,10 @@ def cmd_decide(args):
         sys.exit(f"stopped: {e}")
     print(f"{stats.decided} decided, {stats.rejected} rejected as not terms, "
           f"{stats.composed} full name(s) composed from their parts")
+    for line in looked.renamed:
+        print(f"  {line}")
+    if looked.contextual:
+        print(f"also ordinary words: {'、'.join(looked.contextual)}")
     probs = consistency_problems(store.terms())
     if probs:
         print(f"{len(probs)} consistency note(s); see `lotmtl terms check`")
@@ -224,9 +236,10 @@ def dump_tsv(store: Store, path: str) -> int:
     return len(terms)
 
 
-def load_tsv(store: Store, path: str, default_status: str = "confirmed") -> int:
+def load_tsv(store: Store, path: str, default_status: str = "confirmed", keep=()) -> int:
     """Load a glossary TSV. A row whose rendering changed is confirmed, and its old
-    rendering is added to the avoid list so the check catches leftovers."""
+    rendering is added to the avoid list so the check catches leftovers. Terms whose status
+    is in `keep` are left as they are (a newer starter list never overrides a person)."""
     n = 0
     with open(path, encoding="utf-8", newline="") as f:
         rows = csv.DictReader((line for line in f if not line.startswith("#")), delimiter="\t")
@@ -236,11 +249,14 @@ def load_tsv(store: Store, path: str, default_status: str = "confirmed") -> int:
                 continue
             en = (r.get("en") or "").strip() or None
             t = store.term(zh) or Term(zh=zh, en=None, status="candidate")
+            if t.status in keep:
+                continue
             status = (r.get("status") or "").strip() or default_status
             accept = None if r.get("accept") is None else \
                 [a.strip() for a in r["accept"].split("|") if a.strip()]
             changed = en != t.en or status != t.status or (r.get("note") or "").strip() != t.note \
-                or (accept is not None and accept != (t.accept or []))
+                or (accept is not None and accept != (t.accept or [])) \
+                or (r.get("category") or "").strip() not in ("", t.category)
             if not changed:
                 continue
             if t.en and en and en != t.en and t.en not in (t.avoid or []):
@@ -282,7 +298,7 @@ def cmd_check(args):
     whose translation is out of date because the glossary changed."""
     cfg, store = _open(args)
     stage = make_stage("translate", cfg, store)
-    matcher = active_matcher(store.terms())
+    matcher = active_matcher(store.terms(), store.binding)
     rows = store.outputs("translate")
     stale = clean = 0
     for c in store.chapters(select(store, args.range)):
@@ -304,9 +320,6 @@ def cmd_check(args):
             print(f"    {i}")
         for n in short:
             print(f"    [{n}] short: {len(out[n])} English chars for {len(src[n])} Chinese")
-        omitted = [n for n, p in out.items() if p == OMIT]
-        if len(omitted) > 2:
-            print(f"    {len(omitted)} paragraphs omitted as author's notes: {omitted}")
     print(f"{clean} clean; {stale} out of date (re-run `translate` to redo just those)")
     from .stages import recheck_warnings
     n = recheck_warnings(store)

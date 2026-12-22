@@ -10,11 +10,22 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .glossary import Matcher, english_present
+from .glossary import CONTEXTUAL, Matcher, english_present
+from .mend import LOST
 from .textutil import cjk_chars
 
 OMIT = "<omit>"
+SCENE_BREAK = "* * *"
+_BREAK = re.compile(r"^(?:[…]{3,}|\.{7,}|[*＊※◇◆☆★\-—=~～](?:\s*[*＊※◇◆☆★\-—=~～]){2,})$")
+_SILENCE = re.compile(r"^(?:…{1,2}|\.{3,6})$")
 _LINE = re.compile(r"^\s*\[(\d+)\]\s?(.*)$")
+
+
+def fixed_line(src: str) -> str | None:
+    """The English of a source line that is only marks, always the same: a row of dots or
+    symbols is a scene break, and a lone ellipsis is a silence. None for anything else."""
+    s = src.strip()
+    return SCENE_BREAK if _BREAK.match(s) else "…" if _SILENCE.match(s) else None
 
 
 def number_paragraphs(paras: list[str]) -> str:
@@ -44,7 +55,7 @@ def parse_numbered(text: str) -> tuple[dict[int, str], list[int]]:
 @dataclass
 class Issue:
     para: int
-    kind: str      # missing | extra | duplicate | chinese | empty | term | avoid
+    kind: str      # missing | extra | duplicate | chinese | empty | omit | term | avoid | meaning
     detail: str
     hard: bool     # hard issues must be fixed; soft ones are repaired once, then reported
 
@@ -70,7 +81,7 @@ class Check:
 
 
 # Bump when the checks change, so a caller can recompute saved warnings (stages.recheck_warnings).
-CHECK_VERSION = "check-2"
+CHECK_VERSION = "check-3"
 
 
 def check_translation(source: list[str], out: dict[int, str], matcher: Matcher,
@@ -87,24 +98,30 @@ def check_translation(source: list[str], out: dict[int, str], matcher: Matcher,
             c.issues.append(Issue(n, "missing", "paragraph not in the output", True))
             continue
         if en == OMIT:
+            # Right for a note to readers, but nothing leaves the book unseen.
+            c.issues.append(Issue(n, "omit", f"left out as an author's note: {src[:60]}"
+                                             + ("…" if len(src) > 60 else ""), False))
             continue
         if not en.strip():
             c.issues.append(Issue(n, "empty", "paragraph is empty", True))
             continue
-        left = cjk_chars(en)
+        left = cjk_chars(en) + [ch for ch in en if ch == LOST]
         if left:
             c.issues.append(Issue(n, "chinese", f"untranslated: {''.join(left)[:20]}", True))
-        for _, t in matcher.scan(src):
+        found = [t for _, t in matcher.scan(src)]
+        for t in found:
             # "contextual" terms are a title in some places and an ordinary word in
             # others (正义 is the codename Justice, or just justice); the translator
             # sees them with their note, but they can't be checked mechanically.
-            if t.status == "rejected" or not t.en or t.category == "contextual":
+            if t.status == "rejected" or not t.en or t.category == CONTEXTUAL:
                 continue
             if not english_present(t.en, en, t.accept):
                 c.issues.append(Issue(n, "term", f"source has {t.zh}, which must be rendered "
                                                  f"{t.en!r} (in any grammatical form)", False))
             for bad in t.avoid or []:
-                if english_present(bad, en):
+                # Another term here may rightly use the words this one gave up.
+                if english_present(bad, en) and not any(
+                        o.en and o is not t and english_present(bad, o.en) for o in found):
                     c.issues.append(Issue(n, "avoid", f"{bad!r} must not be used for {t.zh}; "
                                                       f"use {t.en!r}", False))
     # one term issue per (paragraph, term) is enough

@@ -19,6 +19,10 @@ def cjk_chars(text: str) -> list[str]:
     return _CJK.findall(text)
 
 
+def is_cjk(ch: str) -> bool:
+    return "\u3400" <= ch <= "\u9fff"
+
+
 def has_cjk(text: str) -> bool:
     return bool(_CJK.search(text))
 

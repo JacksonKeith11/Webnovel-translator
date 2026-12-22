@@ -14,6 +14,9 @@ from .epub_in import Chapter
 from .store import TERM_ACTIVE, Store
 from .validate import OMIT
 
+# Part of what a caller compares to know its copy is current; bump when the layout changes.
+EXPORT_VERSION = "export-2"
+
 CSS = """\
 body { font-family: serif; line-height: 1.5; margin: 0 4%; }
 h1, h2 { text-align: center; font-weight: normal; margin: 2em 0 1em; }
@@ -30,6 +33,13 @@ def inline(text: str) -> str:
     """Escape text and turn *asterisk italics* into <em>."""
     s = html.escape(text, quote=False)
     return re.sub(r"\*(\S(?:[^*]*?\S)?)\*", r"<em>\1</em>", s)
+
+
+def joins_next(src: str, en: str, next_src: str, next_en: str) -> bool:
+    """Whether a lead-in and the quote after it belong in one paragraph. Chinese novels put
+    他说道： and the speech on separate lines; English sets them together."""
+    return (src.rstrip().endswith(("：", ":")) and next_src.lstrip()[:1] in "“‘「『\"'"
+            and en.rstrip()[-1:] in (",", ":", "—") and next_en.lstrip()[:1] in "\"“'‘*")
 
 
 def _page(title: str, body: str) -> str:
@@ -83,14 +93,19 @@ def write_epub(store: Store, path: str, seqs: list[int], *, title: str, author: 
         head = heading(ch, title_en)
         body = [f"<h2>{inline(head)}</h2>"]
         src = [ch.title] + ch.paras
+        lead = ""
         for n in range(1, len(paras)):
             if paras[n] == OMIT:
+                continue
+            if not bilingual and n + 1 < len(paras) and joins_next(src[n], paras[n], src[n + 1], paras[n + 1]):
+                lead += paras[n].rstrip() + " "
                 continue
             if bilingual:
                 body.append(f'<p class="zh" lang="zh">{html.escape(src[n])}</p>')
                 body.append(f'<p class="en">{inline(paras[n])}</p>')
             else:
-                body.append(f"<p>{inline(paras[n])}</p>")
+                body.append(f"<p>{inline(lead + paras[n])}</p>")
+                lead = ""
         cid = f"c{ch.seq:04d}"
         files[f"{cid}.xhtml"] = _page(head, "\n".join(body))
         items.append(Item(cid, f"{cid}.xhtml", head, ch.part))
@@ -100,10 +115,8 @@ def write_epub(store: Store, path: str, seqs: list[int], *, title: str, author: 
         text = "\n".join(c.title + "\n" + c.text for c in chapters if c.seq in trans)
         terms = [t for t in terms if t.zh in text]
         terms.sort(key=lambda t: t.en.lower())
-        rows = []
-        for t in terms:
-            rows.append(f"<dt>{html.escape(t.en)}</dt><dd>{html.escape(t.zh)}"
-                        + (f" — {html.escape(t.note)}" if t.note else "") + "</dd>")
+        # No notes: they are written for the translator, and say who is really whom.
+        rows = [f"<dt>{html.escape(t.en)}</dt><dd>{html.escape(t.zh)}</dd>" for t in terms]
         files["glossary.xhtml"] = _page("Glossary", "<h1>Glossary</h1>\n<dl>\n"
                                         + "\n".join(rows) + "\n</dl>")
         items.append(Item("glossary", "glossary.xhtml", "Glossary", 10**6))

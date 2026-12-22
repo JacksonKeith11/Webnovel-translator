@@ -1,6 +1,6 @@
 from lotmtl.glossary import Matcher
 from lotmtl.store import Term
-from lotmtl.validate import (check_translation, length_outliers, number_paragraphs,
+from lotmtl.validate import (SCENE_BREAK, check_translation, fixed_line, length_outliers, number_paragraphs,
                              parse_numbered)
 
 SRC = ["雨夜", "雨下了一整夜。", "艾伦站在窗前。"]
@@ -31,7 +31,28 @@ def test_problems():
 def test_omit_and_contextual():
     m = Matcher([Term(zh="正义", en="Justice", status="seed", category="contextual")])
     out, _ = parse_numbered("[0] T\n[1] <omit>\n[2] He wanted fairness.")
-    assert check_translation(["标题", "谢谢打赏", "他追求正义。"], out, m).ok
+    c = check_translation(["标题", "谢谢打赏", "他追求正义。"], out, m)
+    # The ordinary use passes; the omission is reported, but isn't an error.
+    assert [str(i) for i in c.issues] == ["[1] omit: left out as an author's note: 谢谢打赏"]
+    assert not c.hard
+
+
+def test_lost_character_left_in_is_an_error():
+    c = check_translation(["标题", "□来了。"], {0: "T", 1: "□ came."}, Matcher([]))
+    assert [i.kind for i in c.hard] == ["chinese"]
+
+
+def test_given_up_rendering_may_belong_to_another_term():
+    m = Matcher([Term(zh="灵光", en="insight", status="confirmed", avoid=["spirit light"]),
+                 Term(zh="魂灯", en="spirit light", status="confirmed")])
+    out = {0: "T", 1: "Insight came by the spirit light."}
+    assert check_translation(["题", "灵光来自魂灯。"], out, m).ok
+    assert not check_translation(["题", "灵光来了。"], out, m).ok
+
+
+def test_fixed_lines():
+    assert [fixed_line(s) for s in ("…………", "* * * * *", "———", "……", "...", "“……”", "……雨", "雨")] \
+        == [SCENE_BREAK] * 3 + ["…"] * 2 + [None] * 3
 
 
 def test_length_outliers():

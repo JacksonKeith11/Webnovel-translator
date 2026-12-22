@@ -57,7 +57,7 @@ def run_direct(stage: Stage, chapters: list[Chapter], backend: Backend,
     with the rest pending (a pause from outside, such as a web page)."""
     stats = RunStats()
     chs = {c.seq: c for c in chapters}
-    jobs = {seq: stage.prepare(c) for seq, c in chs.items()}
+    jobs: dict = {}   # prepared as each chapter starts, so it sees the chapters just finished
     queue = deque(chs)
     inflight: dict = {}
     limit: UsageLimitError | None = None
@@ -76,6 +76,7 @@ def run_direct(stage: Stage, chapters: list[Chapter], backend: Backend,
                     break
                 while queue and not limit and not stats.stopped and len(inflight) < max(1, concurrency):
                     seq = queue.popleft()
+                    jobs[seq] = stage.prepare(chs[seq])
                     inflight[pool.submit(work, jobs[seq])] = seq
                 if inflight:
                     done, _ = wait(inflight, return_when=FIRST_COMPLETED)
@@ -116,9 +117,6 @@ def run_direct(stage: Stage, chapters: list[Chapter], backend: Backend,
                     sleep(pause)
                     stats.waits += 1
                     limit = None
-                    # The glossary may have been edited during a long wait.
-                    for seq in queue:
-                        jobs[seq] = stage.prepare(chs[seq])
     finally:
         stage.after_run()
     return stats

@@ -20,12 +20,14 @@ from typing import Any
 from . import prompts
 from .config import Config
 from .epub_in import Chapter
-from .glossary import (Matcher, active_matcher, enforced, glossary_block,
+from .glossary import (Matcher, active_matcher, clean_zh, enforced, glossary_block,
                        glossary_fingerprint)
 from .llm import Backend, ModelError, Reply, Request
+from .mend import LOST
 from .store import Store, Term
 from .textutil import has_cjk, sha
-from .validate import OMIT, check_translation, number_paragraphs, parse_numbered
+from .validate import (OMIT, Issue, check_translation, fixed_line, number_paragraphs,
+                       parse_numbered)
 
 
 @dataclass
@@ -70,7 +72,7 @@ class Stage:
     @property
     def matcher(self) -> Matcher:
         if self._matcher is None:
-            self._matcher = active_matcher(self.store.terms())
+            self._matcher = active_matcher(self.store.terms(), self.store.binding)
         return self._matcher
 
     def key(self, ch: Chapter) -> str:
@@ -108,7 +110,7 @@ class ExtractStage(Stage):
         return sha(prompts.EXTRACT_VERSION, self.model, ch.title, ch.paras)
 
     def prepare(self, ch: Chapter) -> Job:
-        known = Matcher(self.store.terms()).hits(ch.title + "\n" + ch.text)
+        known = Matcher(self.store.terms(), self.store.binding).hits(ch.title + "\n" + ch.text)
         known_list = "、".join(h.term.zh for h in known) or "(none)"
         user = (f"KNOWN TERMS (skip these):\n{known_list}\n\n"
                 f"CHAPTER:\n{ch.title}\n" + "\n".join(ch.paras))
@@ -121,10 +123,10 @@ class ExtractStage(Stage):
         text = job.ctx["text"]
         kept, dropped = [], 0
         for it in items:
-            zh = it.get("zh", "").strip()
+            zh = clean_zh(it.get("zh", ""))
             # Only exact strings from the text: a model "correcting" a name would
             # otherwise put a term in the glossary that never matches anything.
-            if len(zh) >= 2 and zh in text:
+            if len(zh) >= 2 and zh in text and LOST not in zh:
                 kept.append({"zh": zh, "category": it.get("category", "other"),
                              "gloss": it.get("gloss", "")[:120]})
             else:
@@ -142,7 +144,10 @@ def rebuild_candidates(store: Store) -> int:
     seen: dict[str, dict] = {}
     for row in store.outputs("extract").values():
         for it in json.loads(row["data"])["terms"]:
-            s = seen.setdefault(it["zh"], {"cats": Counter(), "glosses": []})
+            zh = clean_zh(it["zh"])
+            if len(zh) < 2:
+                continue
+            s = seen.setdefault(zh, {"cats": Counter(), "glosses": []})
             s["cats"][it["category"]] += 1
             if it["gloss"] and it["gloss"] not in s["glosses"] and len(s["glosses"]) < 3:
                 s["glosses"].append(it["gloss"])
@@ -166,7 +171,7 @@ def recount_terms(store: Store) -> None:
     """Occurrences of every term across the story, counted leftmost-longest so a
     name inside a longer name isn't counted twice."""
     terms = store.terms()
-    m = Matcher(terms)
+    m = Matcher(terms, store.binding)
     freq: dict[str, int] = {}
     chaps: dict[str, int] = {}
     first: dict[str, int] = {}
@@ -218,7 +223,9 @@ class TranslateStage(Stage):
 
     The key covers the source, the glossary entries that occur in it, the prompt
     version, model and effort. It deliberately leaves out the recaps of earlier
-    chapters: they help, but a reworded recap is no reason to redo a chapter.
+    chapters and the end of the last one: they help, but a reworded recap is no
+    reason to redo a chapter. The meaning review isn't in it either, so switching
+    it on applies to chapters translated from then on.
     """
 
     name = role = "translate"
@@ -248,12 +255,27 @@ class TranslateStage(Stage):
                 missing += 1
         return ("\n\n".join(lines) or "(this is the first chapter, or no recaps yet)"), missing
 
+    def previous_end(self, ch: Chapter, chars: int = 1500) -> str:
+        """The last few paragraphs of the chapter before, in English, for its voice and wording."""
+        for s in self.store.story_seqs_before(ch.seq, 1):
+            data = self.store.output_data("translate", s)
+            if data:
+                tail: list[str] = []
+                for p in reversed([p for p in data["paras"][1:] if p != OMIT]):
+                    if tail and sum(map(len, tail)) + len(p) > chars:
+                        break
+                    tail.insert(0, p)
+                return "\n".join(tail)
+        return "(not available)"
+
     def prepare(self, ch: Chapter) -> Job:
         src = self.source(ch)
         hits = self.matcher.hits("\n".join(src))
         recaps, missing = self.recaps(ch)
         user = (f"POSITION: {self.part_name(ch)}, {label(ch)}\n\n"
                 f"STORY SO FAR (recaps of the chapters just before this one):\n{recaps}\n\n"
+                f"HOW THE PREVIOUS CHAPTER ENDS IN ENGLISH (for voice and wording; do not output):\n"
+                f"{self.previous_end(ch)}\n\n"
                 f"GLOSSARY:\n{glossary_block(hits)}\n\n"
                 f"CHAPTER (numbered paragraphs, [0] is the title):\n{number_paragraphs(src)}")
         req = Request(self.model, prompts.TRANSLATE_SYSTEM, user, max_tokens=64000,
@@ -261,13 +283,21 @@ class TranslateStage(Stage):
         terms = [h.term for h in enforced(hits)]
         return Job(ch.seq, self.key(ch), req, {
             "source": src, "glossary": glossary_block(hits), "terms": terms,
+            "binding": self.store.binding,
             "missing_recaps": missing,
         })
 
     def finish(self, job: Job, reply: Reply, backend: Backend) -> Outcome:
         src: list[str] = job.ctx["source"]
-        matcher = Matcher(job.ctx["terms"])
-        out, dups = parse_numbered(reply.text)
+        matcher = Matcher(job.ctx["terms"], job.ctx.get("binding"))
+        fixed_lines = {n: line for n, p in enumerate(src) if n and (line := fixed_line(p))}
+
+        def read(text: str) -> tuple[dict[int, str], list[int]]:
+            out, dups = parse_numbered(text)
+            out.update(fixed_lines)
+            return out, dups
+
+        out, dups = read(reply.text)
         usage = [reply.usage]
         check = check_translation(src, out, matcher, dups)
         retried = False
@@ -278,7 +308,7 @@ class TranslateStage(Stage):
             retried = True
             again = backend.complete(replace(job.request, user=job.request.user + prompts.RENUMBER_NOTE))
             usage.append(again.usage)
-            out, dups = parse_numbered(again.text)
+            out, dups = read(again.text)
             check = check_translation(src, out, matcher, dups)
         rounds = 0
         while check.issues and rounds < self.cfg.repair_rounds:
@@ -287,9 +317,9 @@ class TranslateStage(Stage):
             if not targets:
                 break
             rounds += 1
-            fix = backend.complete(self.repair_request(job, out, check, targets))
+            fix = backend.complete(self.repair_request(job, out, check.issues, targets))
             usage.append(fix.usage)
-            fixed, _ = parse_numbered(fix.text)
+            fixed, _ = read(fix.text)
             for n in targets:
                 if n in fixed:
                     out[n] = fixed[n]
@@ -301,16 +331,54 @@ class TranslateStage(Stage):
             raise ModelError(f"{len(check.hard)} paragraph problem(s) left after "
                              + ("a full retry and " if retried else "")
                              + f"{rounds} repair round(s): {shown}")
+        reviewed = 0
+        if self.cfg.review:
+            reviewed = self.review(job, out, matcher, backend, usage, read)
+            check = check_translation(src, out, matcher)
         warnings = [str(i) for i in check.issues]
         if job.ctx.get("missing_recaps"):
             warnings.append(f"translated without {job.ctx['missing_recaps']} earlier recap(s)")
         data = {"paras": [out[n] for n in range(len(src))], "repairs": rounds,
-                "retried": retried, "warnings": warnings}
+                "retried": retried, "reviewed": reviewed, "warnings": warnings}
         return Outcome(data, reply.model, usage, warnings)
 
-    def repair_request(self, job: Job, out: dict[int, str], check, targets: list[int]) -> Request:
+    def review(self, job: Job, out: dict[int, str], matcher: Matcher, backend: Backend,
+               usage: list[dict], read) -> int:
+        """Have the finished chapter compared with the Chinese for meaning, and redo the
+        paragraphs found wrong. Returns how many changed. A redone paragraph that fails the
+        checks is dropped for the one it was to replace, so a review never costs a chapter."""
         src: list[str] = job.ctx["source"]
-        problems = "\n".join(f"- {i}" for i in check.issues if i.para in targets)
+        pairs = "\n".join(f"[{n}] {src[n]}\n    {out[n]}" for n in range(len(src)))
+        look = backend.complete(Request(
+            self.model, prompts.REVIEW_SYSTEM,
+            f"GLOSSARY:\n{job.ctx['glossary']}\n\nCHAPTER (each Chinese paragraph, then its "
+            f"English):\n{pairs}", max_tokens=16000, effort=self.effort))
+        usage.append(look.usage)
+        notes, _ = parse_numbered(look.text)
+        found = [Issue(n, "meaning", why, False) for n, why in sorted(notes.items())
+                 if n < len(src) and why and fixed_line(src[n]) is None]
+        if not found:
+            return 0
+        targets = [i.para for i in found]
+        fix = backend.complete(self.repair_request(job, out, found, targets))
+        usage.append(fix.usage)
+        fixed, _ = read(fix.text)
+        changed = 0
+        for n in targets:
+            if n not in fixed or fixed[n] == out[n] or fixed[n] == OMIT:
+                continue
+            one = check_translation([src[n]], {0: fixed[n]}, matcher)
+            was = check_translation([src[n]], {0: out[n]}, matcher)
+            if not one.hard and len(one.issues) <= len(was.issues):
+                out[n] = fixed[n]
+                changed += 1
+        return changed
+
+    def repair_request(self, job: Job, out: dict[int, str], issues: list[Issue],
+                       targets: list[int]) -> Request:
+        src: list[str] = job.ctx["source"]
+        problems = "\n".join(f"- {i}" for i in issues if i.para in targets)
+        now = "\n".join(f"[{n}] {out[n]}" for n in targets if n in out and n < len(src)) or "(none)"
         redo = "\n".join(f"[{n}] {src[n]}" for n in targets if n < len(src))
         around = sorted({m for n in targets for m in (n - 1, n + 1)
                          if 0 <= m < len(src) and m not in targets and m in out
@@ -319,6 +387,7 @@ class TranslateStage(Stage):
         user = (f"PROBLEMS FOUND:\n{problems}\n\n"
                 f"GLOSSARY:\n{job.ctx['glossary']}\n\n"
                 f"SOURCE PARAGRAPHS TO TRANSLATE AGAIN:\n{redo}\n\n"
+                f"THEIR ENGLISH NOW:\n{now}\n\n"
                 f"ENGLISH AROUND THEM (for continuity; do not output these):\n{context}\n\n"
                 f"Output only paragraphs {', '.join(f'[{n}]' for n in targets)}.")
         return Request(self.model, prompts.REPAIR_SYSTEM, user, max_tokens=32000,
@@ -329,7 +398,7 @@ def recheck_warnings(store: Store) -> int:
     """Recompute the warnings saved with every translation under the current checks and
     glossary, without asking the model; outputs keep their keys. Returns how many
     chapters' warnings changed."""
-    matcher = active_matcher(store.terms())
+    matcher = active_matcher(store.terms(), store.binding)
     rows = store.outputs("translate")
     changed = 0
     for ch in store.chapters(list(rows)):

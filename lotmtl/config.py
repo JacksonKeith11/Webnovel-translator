@@ -25,6 +25,7 @@ class Config:
     concurrency: int = 1
     context_chapters: int = 3
     repair_rounds: int = 2
+    review: bool = False            # a second look at each chapter's meaning (more usage)
     refusal_fallback: bool = True
     decide_batch_size: int = 30
 
@@ -57,7 +58,7 @@ def load(path: str = "project.toml") -> Config:
               "call_timeout"):
         if k in run:
             setattr(cfg, k, int(run[k]))
-    for k in ("refusal_fallback", "wait_on_limit"):
+    for k in ("refusal_fallback", "wait_on_limit", "review"):
         if k in run:
             setattr(cfg, k, bool(run[k]))
     for k in ("backend", "claude_bin"):

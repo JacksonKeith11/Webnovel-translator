@@ -22,16 +22,24 @@ machine translation breaks.
 | One person with several identities gets merged into one name | The unit of consistency is the **surface string**, not the entity. Klein Moretti, Sherlock Moriarty and Gehrman Sparrow stay three names. Who is who goes in each entry's note, which the translator sees. |
 | A full name drifts from its parts (Klein Moretti vs. Moretti) | A dotted name is **composed from its decided parts** (克莱恩 + 莫雷蒂 → Klein Moretti), and `terms check` flags any mismatch. |
 | 愚者 is counted inside 不属于这个时代的愚者 | Terms are matched **leftmost-longest without overlap**, so a stretch of text counts once. A rejected longer phrase shields the shorter term inside it. |
+| 红月 is found inside 绯红月光, or 道格 (Doug) inside 知道格斗 | Chinese has no spaces, so **word boundaries come from the book's own statistics**: a match is refused when the character beside it nearly always pairs with the term's edge (绯 with 红). No dictionary, so an unfamiliar name is never cut in two. |
+| An ordinary word is forced into a title ("a Spectator in a cinema") | Such terms are marked **`contextual`** when they're decided. The translator is told the rendering is only for the name or title, and the check doesn't demand it. |
+| Two different things get the same English | `decide` ends with an **audit**: terms that share a rendering go back to the model once (the most used one keeps it), full names follow their parts, and terms caught with a full stop are trimmed. |
+| The scraped file has holes: 祂 became `?`, and whole lines are garbled | The reader **mends the source** (`mend.py`): a lost character is marked □, which the prompts explain, and a line whose bytes slipped by one is put back in step. |
+| Spelling, numbers and titles drift between chapters | A **fixed style sheet** in the prompt, and the **end of the previous chapter's English** with each chapter. Scene breaks are set by the program, not the model. |
 | Paragraphs get skipped, merged or cut off, and nobody notices | Paragraphs go in **numbered** and must come back one for one. Missing, extra or duplicate paragraphs are exact checks, not length guesses. A side-by-side bilingual edition comes free. |
 | A model leaves Chinese in, or misses a glossary term | Every reply is **checked**: Chinese left over, empty paragraphs, required renderings missing (in any grammatical form: "Beyonders" and "pence" count for Beyonder and penny, and an entry can list other accepted forms), retired renderings used. **Only the broken paragraphs** are re-translated, with the English around them for continuity. A reply with a paragraph number past the end, which usually means one paragraph was split and the rest shifted, gets one full retry instead, since no single-paragraph fix can realign it. A chapter that can't be fixed is never saved half-done. |
 | Callbacks, running jokes and scene state get lost between chapters | Each chapter is translated with **recaps of the chapters just before it**. The recaps are written chapter by chapter, independently, so they can run in parallel and in batches, unlike a rolling summary that has to run in sequence. |
 | Fixing one name means re-running the whole book | Every output is saved under a **content key** (source + the glossary entries it uses + prompt version + model + effort). Change a rendering and only the chapters that contain it become pending. Recaps aren't part of the translation key, so a reworded recap doesn't trigger re-translation. |
 | A full book takes a lot of usage | On a plan, a run **paces itself through usage limits**: when one is hit, the chapter goes back in the queue and the run sleeps until the reset, then carries on (or stops, with `--no-wait`, and resumes when you rerun it). On the API, every stage can run as a **Message Batch** at half price. `estimate` sizes a run before you start, and it switches to measured numbers once some chapters have run. |
-| Author notes get translated as story ("PS: vote for me!") | The reader drops leave notices and afterwords, postscripts at the end of chapters, and thank-you notes in titles. The translator can mark any leftover as `<omit>`. |
+| Author notes get translated as story ("PS: vote for me!") | The reader drops leave notices and afterwords, postscripts at the end of chapters, and thank-you notes in titles. The translator can mark any leftover as `<omit>`; each one gets a second opinion and is then listed as a warning, so nothing leaves the book unseen. |
 
 There's deliberately no separate English-only polish pass. With a strong translator model and a
 voice guide written for this book, a second rewrite costs as much again and adds risk of drift.
-The paragraph-level checks and repairs are where the second look goes.
+The paragraph-level checks and repairs are where the second look goes. What those can't see is a
+sentence that is fluent, complete and wrong. `review = true` in `[run]` adds a pass for that: the
+finished chapter is compared with the Chinese for meaning, and only the paragraphs found wrong are
+redone. It's off by default, since it adds up to two requests a chapter.
 
 ## Setup
 
@@ -68,7 +76,8 @@ ingest → extract → decide → (you review) → summarize → translate → c
    counted across the book.
 2. **decide**: picks one English rendering per term. Terms go in frequency order, in batches,
    and each batch sees the related decisions already made. Every decision records its
-   reasoning, alternatives, a note for the translator, and a 1–5 priority for human review.
+   reasoning, alternatives, a note for the translator, and a 1–5 priority for human review. The
+   model sees each term in four places spread over the book. Then the audit described above.
 3. **review**: you set the canon. Set any rendering with `lotmtl terms set 源 "English"`, or
    export the glossary to a spreadsheet and import it back with `lotmtl terms export
    glossary.tsv` / `lotmtl terms import glossary.tsv`. When you change a rendering, the old one
@@ -81,8 +90,9 @@ ingest → extract → decide → (you review) → summarize → translate → c
    contains and recaps of the chapters before it, then checks and repairs the result.
 6. **check**: rechecks saved translations against the *current* glossary and lists chapters that
    are out of date.
-7. **export**: writes an EPUB with parts, a nested table of contents and a glossary appendix.
-   `--bilingual` puts each Chinese paragraph above its English.
+7. **export**: writes an EPUB with parts, a nested table of contents and a glossary appendix
+   (names only: the notes give the story away). A lead-in ending in a colon is set in one paragraph
+   with the speech after it, as English does. `--bilingual` keeps every paragraph apart and puts each Chinese paragraph above its English.
 
 A sensible first run is a small one:
 
@@ -142,7 +152,7 @@ the kind of use a plan's terms speak to; check yours before translating the whol
 
 Other `[run]` settings: `concurrency` (chapters at a time; default 1, since more just spends the
 plan's allowance faster), `wait_on_limit`, `call_timeout`, how many earlier chapters' recaps go
-with each chapter, repair rounds, and, for the API, the refusal fallback (a declined request is
+with each chapter, repair rounds, `review` (the meaning check), and, for the API, the refusal fallback (a declined request is
 retried on a fallback model in the same call).
 
 ## Glossary statuses
@@ -157,18 +167,19 @@ retried on a fallback model in the same call).
 
 Category `contextual` marks a word that is a title in some places and an ordinary word in others
 (正义: the codename Justice, or plain justice). The translator sees it with its note, but the
-automatic check doesn't demand the rendering.
+automatic check doesn't demand the rendering. The model sets it when it decides a term.
 
 ## Layout
 
 ```
 lotmtl/
   epub_in.py    read the EPUB; classify chapters, notes, side stories; strip author postscripts
+  mend.py       repair a damaged source: lost characters, garbled lines
   store.py      SQLite: chapters, glossary, stage outputs with their keys, batches, usage
-  glossary.py   leftmost-longest matcher, prompt blocks, consistency checks
+  glossary.py   leftmost-longest matcher, word boundaries, prompt blocks, consistency checks
   prompts.py    the system prompts (static per stage, so they cache)
   stages.py     extract / summarize / translate: prepare → finish (check, repair) → save
-  decide.py     glossary decisions in ordered batches
+  decide.py     glossary decisions in ordered batches, and the audit
   validate.py   numbered-paragraph parsing and checks
   runner.py     direct runs (paced through plan usage limits) and Message Batches (API)
   llm.py        Claude Code backend (plan), Claude API backend, and a test fake

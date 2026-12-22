@@ -6,7 +6,7 @@ import zipfile
 import pytest
 
 from lotmtl import prompts
-from lotmtl.decide import decide
+from lotmtl.decide import audit, decide, snippets
 from lotmtl.export import write_epub
 from lotmtl.llm import FakeBackend, ModelError
 from lotmtl.runner import collect, run_direct, submit_batch
@@ -53,7 +53,8 @@ def handler(req):
         zhs = re.findall(r"^- (\S+)  \(occurs", req.user, re.M)
         return json.dumps({"decisions": [
             {"zh": zh, "is_term": zh != "老人", "category": "person", "reasoning": "r",
-             "alternatives": ["Alan Grey"], "en": "Alan Grey", "note": "", "review": 2}
+             "alternatives": ["Alan Grey"], "en": "Alan Grey", "contextual": False, "note": "",
+             "review": 2}
             for zh in zhs]})
     if req.system == prompts.SUMMARIZE_SYSTEM:
         return "Allen watches the rain in Ashport."
@@ -234,3 +235,133 @@ def test_export(cfg, store, tmp_path, bilingual):
     assert ("雨下了一整夜。" in c1) == bilingual
     assert "Part 1: 灯匠" in nav and "Part 2" in nav
     assert "Lamplighters" in gl and "Allen" in gl
+    assert "a secret society" not in gl      # notes are for the translator, and give things away
+
+
+def test_previous_chapters_end_goes_with_the_next(cfg, store):
+    fake = FakeBackend(handler)
+    run_direct(make_stage("translate", cfg, store), store.chapters([1, 2]), fake, log=lambda *a: None)
+    first, second = [r.user.split("HOW THE PREVIOUS CHAPTER ENDS", 1)[1].split("GLOSSARY:")[0]
+                     for r in fake.requests]
+    assert "(not available)" in first
+    # Chapter 1 was only translated in this same run.
+    assert "English for paragraph 3 with Lamplighters" in second
+
+
+def test_scene_breaks_are_always_the_same(cfg, store):
+    ch = store.chapter(1)
+    ch.paras.insert(1, "…………")
+    store.replace_chapters([ch])
+    run_direct(make_stage("translate", cfg, store), store.chapters([1]), FakeBackend(handler),
+               log=lambda *a: None)
+    assert store.output_data("translate", 1)["paras"][2] == "* * *"
+
+
+def test_omission_gets_a_second_opinion_then_a_warning(cfg, store):
+    def h(req, answer="<omit>"):
+        if req.system == prompts.REPAIR_SYSTEM:
+            return f"[1] {answer}"
+        return re.sub(r"\[1\] .*", "[1] <omit>", fake_translate(req.user))
+    tr = make_stage("translate", cfg, store)
+    run_direct(tr, store.chapters([1]), FakeBackend(h), log=lambda *a: None)
+    assert store.output_data("translate", 1)["warnings"] == [
+        "[1] omit: left out as an author's note: 雨下了一整夜。"]
+    fake = FakeBackend(lambda r: h(r, "It rained all night."))
+    run_direct(tr, store.chapters([1]), fake, log=lambda *a: None)
+    data = store.output_data("translate", 1)
+    assert data["paras"][1] == "It rained all night." and data["warnings"] == []
+    assert "THEIR ENGLISH NOW:\n[1] <omit>" in fake.requests[1].user
+
+
+def test_review_redoes_only_what_it_finds(cfg, store):
+    cfg.review = True
+
+    def h(req):
+        if req.system == prompts.REVIEW_SYSTEM:
+            return "[1] says it was dry; the Chinese says it rained all night\n[2] fine wording, wrong name"
+        if req.system == prompts.REPAIR_SYSTEM:
+            return "[1] It rained all night.\n[2] Someone stood there."   # [2] loses its names
+        return fake_translate(req.user)
+    fake = FakeBackend(h)
+    run_direct(make_stage("translate", cfg, store), store.chapters([1]), fake, log=lambda *a: None)
+    data = store.output_data("translate", 1)
+    assert len(fake.requests) == 3 and "[1] meaning: says it was dry" in fake.requests[2].user
+    assert data["paras"][1] == "It rained all night." and data["reviewed"] == 1
+    assert data["paras"][2].endswith("with Allen, Gray, Ashport") and data["warnings"] == []
+    # Nothing found: one extra request, nothing changed.
+    fake = FakeBackend(lambda r: "none" if r.system == prompts.REVIEW_SYSTEM else fake_translate(r.user))
+    run_direct(make_stage("translate", cfg, store), store.chapters([2]), fake, log=lambda *a: None)
+    assert len(fake.requests) == 2 and store.output_data("translate", 2)["reviewed"] == 0
+
+
+def test_lead_in_joins_its_quote(cfg, store, tmp_path):
+    ch = store.chapter(1)
+    ch.paras = ["老人说道：", "“灯灭了。”", "他说：", "雨停了。"]
+    store.replace_chapters([ch])
+    english = "[0] Rain\n[1] The old man said,\n[2] \"The lamp is out.\"\n[3] He said:\n[4] The rain stopped."
+    run_direct(make_stage("translate", cfg, store), store.chapters([1]), FakeBackend(lambda r: english),
+               log=lambda *a: None)
+    path = str(tmp_path / "out.epub")
+    write_epub(store, path, [1], title="Test", author="A")
+    with zipfile.ZipFile(path) as z:
+        c1 = z.read("OEBPS/c0001.xhtml").decode()
+    assert '<p>The old man said, "The lamp is out."</p>' in c1
+    assert "<p>He said:</p>\n<p>The rain stopped.</p>" in c1
+
+
+def test_snippets_come_from_across_the_book():
+    texts = [(i, f"第{i}天灯匠来了") for i in range(1, 101)]
+    assert [re.search(r"\d+", s).group() for s in snippets("灯匠", texts, None)] == ["1", "34", "67", "100"]
+
+
+def test_audit(cfg, store):
+    def add(zh, en, freq, status="decided", **kw):
+        store.upsert_term(Term(zh=zh, en=en, freq=freq, status=status, **kw))
+    add("灯塔", "beacon", 50)
+    add("烽火", "beacon", 9)                       # a different thing with the same English
+    add("看客", "Watcher", 20, note="a rank; otherwise an onlooker")
+    add("我们都会走。", "We will all go.", 3)        # caught with its full stop
+    add("艾伦.格雷", "Alan Grey", 5)               # its parts are Allen and Gray now
+    asked = []
+
+    def h(req):
+        asked.append(req)
+        if req.system == prompts.CONTEXTUAL_SYSTEM:
+            return json.dumps({"contextual": ["看客", "没有的词"]})
+        zhs = re.findall(r"^- (\S+)  \(occurs", req.user, re.M)
+        assert zhs == ["烽火"]                     # the most used one keeps its rendering
+        return json.dumps({"decisions": [{"zh": "烽火", "is_term": True, "category": "item",
+                                          "reasoning": "r", "alternatives": [], "en": "signal fire",
+                                          "contextual": False, "note": "", "review": 2}]})
+    fake = FakeBackend(h)
+    a = audit(cfg, store, fake)
+    assert store.term("我们都会走。") is None and store.term("我们都会走").en == "We will all go"
+    assert store.term("艾伦.格雷").en == "Allen Gray"
+    assert store.term("看客").category == "contextual" and a.contextual == ["看客"]
+    assert store.term("烽火").en == "signal fire" and store.term("灯塔").en == "beacon"
+    assert len(asked) == 2 and a.settled == 1
+    again = audit(cfg, store, fake)
+    assert len(asked) == 2 and not again.renamed and not again.settled
+
+
+def test_shared_rendering_kept_is_not_asked_about_again(cfg, store):
+    for zh, freq in (("灯塔", 50), ("灯楼", 9)):
+        store.upsert_term(Term(zh=zh, en="lighthouse", freq=freq, status="decided",
+                               version=prompts.DECIDE_VERSION))
+    fake = FakeBackend(lambda r: json.dumps({"decisions": [
+        {"zh": "灯楼", "is_term": True, "category": "place", "reasoning": "same thing", "alternatives": [],
+         "en": "lighthouse", "contextual": False, "note": "", "review": 1}]}))
+    assert audit(cfg, store, fake).settled == 1 and audit(cfg, store, fake).settled == 0
+    assert len(fake.requests) == 1
+
+
+def test_newer_seeds_never_override_a_person(store, tmp_path):
+    from lotmtl.cli import load_tsv
+    path = tmp_path / "seed.tsv"
+    path.write_text("zh\ten\tstatus\tcategory\tnote\taccept\n灰港\tGreyport\tseed\tplace\n"
+                    "灯塔\tbeacon\tseed\tcontextual\ta note\tlight | lamp\n", encoding="utf-8")
+    store.upsert_term(Term(zh="灯塔", en="lighthouse", status="decided"))
+    assert load_tsv(store, str(path), "seed", keep=("confirmed",)) == 1
+    t = store.term("灯塔")
+    assert (t.en, t.status, t.category, t.accept) == ("beacon", "seed", "contextual", ["light", "lamp"])
+    assert store.term("灰港").en == "Ashport"

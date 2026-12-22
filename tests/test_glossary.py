@@ -1,4 +1,4 @@
-from lotmtl.glossary import (Matcher, composed_name, consistency_problems, english_present,
+from lotmtl.glossary import (Binding, Matcher, clean_zh, composed_name, consistency_problems, english_present,
                              glossary_block)
 from lotmtl.store import Term
 
@@ -17,6 +17,33 @@ def test_rejected_longer_phrase_shields_shorter():
     from lotmtl.glossary import active_matcher, enforced
     m = active_matcher([T("灯匠", "Lampwright"), T("灯匠铺子", None, status="rejected")])
     assert [h.term.zh for h in enforced(m.hits("他走进灯匠铺子"))] == []
+
+
+def test_binding_keeps_terms_out_of_longer_words():
+    # 绿 is nearly always followed by 灯 (绿灯 as a word); 的 precedes anything.
+    book = "绿灯亮了。" * 20 + "他的灯匠朋友。灯匠来了。" * 15 + "绿灯匠气十足。" + "红的伞，她的家，海的风，旧的门。" * 30
+    m = Matcher([T("灯匠", "Lampwright")], Binding(book))
+    assert [h.count for h in m.hits("他的灯匠朋友")] == [1]
+    assert m.hits("绿灯匠气十足") == []
+    assert [h.count for h in Matcher([T("灯匠", "Lampwright")]).hits("绿灯匠气十足")] == [1]
+
+
+def test_binding_does_not_blame_the_term_itself():
+    # 小 appears mostly before 艾伦, so it proves nothing about 小艾.
+    m = Matcher([T("艾伦", "Allen")], Binding("小艾伦笑了。" * 30 + "艾伦走了。" * 5 + "大小。"))
+    assert [h.count for h in m.hits("小艾伦笑了")] == [1]
+
+
+def test_contextual_terms_are_marked_and_change_the_key():
+    from lotmtl.glossary import glossary_fingerprint
+    plain, ctx = T("看客", "Watcher"), T("看客", "Watcher", category="contextual")
+    a, b = Matcher([plain]).hits("看客"), Matcher([ctx]).hits("看客")
+    assert "only as the name or title" in glossary_block(b) and "only" not in glossary_block(a)
+    assert glossary_fingerprint(a) != glossary_fingerprint(b)
+
+
+def test_clean_zh():
+    assert clean_zh(" 我们都会走。") == "我们都会走" and clean_zh("《灯》") == "《灯》"
 
 
 def test_english_present():

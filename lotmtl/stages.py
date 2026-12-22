@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Callable
 
 from . import prompts
 from .cast import cast_sheet, parse_recap
@@ -230,12 +230,16 @@ class TranslateStage(Stage):
     chapters, the character sheet made from them and the end of the last one: they
     help, but a reworded recap is no reason to redo a chapter. The polish and the
     meaning review aren't in it either, so switching one on or off applies to
-    chapters translated from then on. Nor are the lines an earlier chapter already has.
+    chapters translated from then on. Nor are the lines an earlier chapter already has,
+    or the reader's taste.
     """
 
     name = role = "translate"
     SECTION = 25   # paragraphs polished at a time: given a whole chapter, an editor changes far less
     AROUND = 6     # paragraphs shown on each side of them
+    # What to tell the translator of a chapter about style, such as taste.guidance; asked as the
+    # chapter starts. Not in the key: it is for the chapters translated from then on.
+    style: Callable[[Chapter], str] | None = None
 
     def source(self, ch: Chapter) -> list[str]:
         return [ch.title] + ch.paras
@@ -305,8 +309,10 @@ class TranslateStage(Stage):
                     break
         return "\n".join(shown.values()), where
 
-    def prepare(self, ch: Chapter) -> Job:
+    def prepare(self, ch: Chapter, style: str | None = None) -> Job:
         src = self.source(ch)
+        if style is None:
+            style = self.style(ch) if self.style else ""
         hits = self.matcher.hits("\n".join(src))
         recaps, missing = self.recaps(ch)
         echoes, echoed = self.echoes(ch)
@@ -318,13 +324,14 @@ class TranslateStage(Stage):
                 f"GLOSSARY:\n{glossary_block(hits)}\n\n"
                 + (f"LINES SEEN BEFORE (and the paragraph each is in there, in English):\n{echoes}\n\n"
                    if echoes else "")
+                + (f"{style}\n\n" if style else "")
                 + f"CHAPTER (numbered paragraphs, [0] is the title):\n{number_paragraphs(src)}")
         req = Request(self.model, prompts.TRANSLATE_SYSTEM, user, max_tokens=64000,
                       effort=self.effort)
         terms = [h.term for h in enforced(hits)]
         return Job(ch.seq, self.key(ch), req, {
             "source": src, "glossary": glossary_block(hits), "terms": terms,
-            "binding": self.store.binding, "echoed": echoed,
+            "binding": self.store.binding, "echoed": echoed, "style": style,
             "missing_recaps": missing,
         })
 
@@ -407,7 +414,7 @@ class TranslateStage(Stage):
         an editor's prompt."""
         src: list[str] = job.ctx["source"]
         stop = len(src) if last is None else min(last + 1, len(src))
-        pairs = "\n".join(f"[{n}] {src[n]}\n    {out[n]}" for n in range(max(0, first), stop))
+        pairs = "\n".join(f"[{n}] {src[n]}\n    {out[n]}" for n in range(max(0, first), stop) if n in out)
         return (f"GLOSSARY:\n{job.ctx['glossary']}\n\nCHAPTER (each Chinese paragraph, then its "
                 f"English):\n{pairs}")
 
@@ -431,6 +438,7 @@ class TranslateStage(Stage):
         rewords a line an earlier chapter has is dropped for the wording it was to replace."""
         src: list[str] = job.ctx["source"]
         user = (self.side_by_side(job, out, first - self.AROUND, last + self.AROUND)
+                + (f"\n\n{job.ctx['style']}" if job.ctx["style"] else "")
                 + f"\n\nEdit only paragraphs [{first}] to [{last}]. The others are there for context.")
         edit = backend.complete(Request(self.model, prompts.POLISH_SYSTEM, user, max_tokens=32000,
                                         effort=self.effort))
@@ -449,6 +457,37 @@ class TranslateStage(Stage):
                 out[n] = text
                 changed += 1
         return changed
+
+    def passage(self, job: Job, first: int, last: int, backend: Backend,
+                usage: list[dict]) -> list[str]:
+        """Translate only paragraphs first to last of a prepared chapter, and polish them if that
+        is on, for comparing versions. Nothing is saved. Raises ModelError if it can't be read."""
+        src: list[str] = job.ctx["source"]
+        want = range(first, last + 1)
+        matcher = Matcher(job.ctx["terms"], job.ctx.get("binding"))
+
+        def problems() -> list[Issue]:
+            found = check_translation([src[n] for n in want],
+                                      {n - first: out[n] for n in want if n in out}, matcher)
+            return [replace(i, para=i.para + first) for i in found.issues]
+
+        reply = backend.complete(replace(job.request, max_tokens=16000, user=job.request.user
+                                         + f"\n\nTranslate only paragraphs [{first}] to [{last}]. "
+                                           "The others are there for context."))
+        usage.append(reply.usage)
+        out = {n: t for n, t in parse_numbered(reply.text)[0].items() if n in want}
+        issues = problems()
+        if issues:
+            targets = sorted({i.para for i in issues})
+            fix = backend.complete(self.repair_request(job, out, issues, targets))
+            usage.append(fix.usage)
+            out.update({n: t for n, t in parse_numbered(fix.text)[0].items() if n in targets})
+            bad = [i for i in problems() if i.hard or i.kind == "omit"]
+            if bad:
+                raise ModelError("; ".join(map(str, bad[:3])))
+        if self.cfg.polish:
+            self.polish(job, out, first, last, matcher, backend, usage)
+        return [out[n] for n in want]
 
     def review(self, job: Job, out: dict[int, str], matcher: Matcher, backend: Backend,
                usage: list[dict], read) -> int:
@@ -508,7 +547,7 @@ def recheck_warnings(store: Store) -> int:
         data = json.loads(rows[ch.seq]["data"])
         out = dict(enumerate(data["paras"]))
         found = [str(i) for i in check_translation([ch.title] + ch.paras, out, matcher).issues]
-        found += [w for w in data.get("warnings", []) if w.startswith("translated without")]
+        found += [w for w in data.get("warnings", []) if not w.startswith("[")]   # notes, not checks
         if found != data.get("warnings", []):
             data["warnings"] = found
             store.update_output_data("translate", ch.seq, data)

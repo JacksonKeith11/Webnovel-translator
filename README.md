@@ -189,6 +189,7 @@ lotmtl/
   glossary.py   leftmost-longest matcher, word boundaries, prompt blocks, consistency checks
   echoes.py     long sentences that come back in a later chapter
   cast.py       the character sheet, from the recaps' notes on people
+  taste.py      the taste test: blind pairs of passages, and what a reader's picks tell the translator
   prompts.py    the system prompts (static per stage, so they cache)
   stages.py     extract / summarize / translate: prepare → finish (check, repair, polish, review) → save
   decide.py     glossary decisions in ordered batches, and the audit

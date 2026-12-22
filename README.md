@@ -128,7 +128,8 @@ restarts in every part), `p3` means a whole part, and `s1440-s1447` means docume
 ## Settings
 
 `project.toml` (written by `init`) sets the model and effort for each stage. Everything defaults to
-**Claude Opus 5.5**. If you're thinking of switching the translator model, try a few chapters on
+**Claude Opus 5.5**. Claude Opus 5.6 (`claude-opus-5-6`) costs the same and needs Claude Code 2.1.354
+or later. If you're thinking of switching the translator model, try a few chapters on
 each and compare first.
 
 `[run] backend` chooses how requests reach Claude:
@@ -141,7 +142,7 @@ each and compare first.
 The whole book is roughly 26M tokens in and 6M out across extraction, recaps and translation.
 On a plan, that's many usage windows, so expect days rather than hours; `lotmtl status` shows
 usage per chapter once a few have run. On the API, at list prices with batching, it costs
-roughly $63 to translate on Opus 5.5 or $32 on Sonnet 5.5, plus about $35 for extraction and
+roughly $63 to translate on Opus 5.5 or 5.6, or $32 on Sonnet 5.5, plus about $35 for extraction and
 recaps.
 
 Each `claude -p` call runs with the stage's own system prompt, no tools, `--safe-mode` (so your

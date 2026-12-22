@@ -366,7 +366,7 @@ def cmd_estimate(args):
           "  (glossary decisions extra: usually a few dollars)")
     if args.stage in (None, "translate"):
         print("translate with other models, batched:")
-        for m in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"):
+        for m in ("claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"):
             if m in PRICES:
                 e = estimate(store, "translate", m, cfg.effort.get("translate"), seqs)
                 print(f"  {m:<18} ${e.batch:,.2f}")

@@ -12,9 +12,10 @@ from dataclasses import dataclass
 from .store import Store
 
 # $ per million tokens: input, output, cache read. Anthropic list prices as of
-# November 2026; check https://www.anthropic.com/pricing before a big run.
+# December 2026; check https://www.anthropic.com/pricing before a big run.
 PRICES = {
     "claude-fable-5-2": (8.00, 40.00, 0.20),
+    "claude-opus-5-6": (4.00, 20.00, 0.20),
     "claude-opus-5-5": (4.00, 20.00, 0.20),
     "claude-opus-5": (5.00, 25.00, 0.50),
     "claude-sonnet-5-5": (2.00, 10.00, 0.10),

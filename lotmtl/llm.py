@@ -19,7 +19,7 @@ from typing import Callable, Iterator, Protocol
 
 # Models that accept the server-side refusal fallback (beta). On a policy decline
 # the API re-runs the request on a fallback model it picks, inside the same call.
-_FALLBACK_MODELS = ("claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5",
+_FALLBACK_MODELS = ("claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5",
                     "claude-fable-5-2", "claude-fable-5-1")
 _FALLBACK_BETA = "server-side-fallback-2026-07-01"
 

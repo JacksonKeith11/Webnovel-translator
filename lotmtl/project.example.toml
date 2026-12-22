@@ -7,7 +7,8 @@ title_zh = "诡秘之主"
 author = "Cuttlefish That Loves Diving"
 db = "work/lotm.sqlite"
 
-# The model for each stage. Everything defaults to Claude Opus 5.5. Translation is
+# The model for each stage. Everything defaults to Claude Opus 5.5;
+# "claude-opus-5-6" costs the same (and needs Claude Code 2.1.354 or later). Translation is
 # most of the work (see `lotmtl estimate`), so it is the role where a lighter model
 # saves the most usage, e.g. "claude-sonnet-5-5" or "claude-haiku-5-5". Try one on a
 # few chapters and compare before switching a whole run.

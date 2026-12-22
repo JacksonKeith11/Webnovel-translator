@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import tomllib
 from dataclasses import dataclass, field
-from importlib import resources
+from pathlib import Path
 
 ROLES = ("extract", "decide", "summarize", "translate")
 
@@ -38,7 +38,7 @@ class Config:
 
 
 def example_text() -> str:
-    return resources.files(__package__).joinpath("project.example.toml").read_text(encoding="utf-8")
+    return Path(__file__).with_name("project.example.toml").read_text(encoding="utf-8")
 
 
 def load(path: str = "project.toml") -> Config:

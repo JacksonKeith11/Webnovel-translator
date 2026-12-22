@@ -39,7 +39,9 @@ wait_on_limit = true     # on a plan usage limit, sleep until it resets and carr
 concurrency = 1          # chapters at a time; more uses the plan's allowance faster
 context_chapters = 3     # recaps of this many earlier chapters go with each chapter
 repair_rounds = 2        # attempts to fix broken paragraphs before giving up on a chapter
-review = false           # check each chapter against the Chinese for meaning, and redo what is
-                         # wrong: two more requests a chapter at most
+polish = true            # edit each finished chapter's English to read like a novel: one more
+                         # request a chapter
+review = true            # then check it against the Chinese for meaning, and redo what is wrong:
+                         # two more requests a chapter at most
 refusal_fallback = true  # api backend: retry a declined request on a fallback model
 decide_batch_size = 30   # candidates per glossary decision request

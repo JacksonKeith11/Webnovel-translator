@@ -7,8 +7,8 @@ from __future__ import annotations
 
 EXTRACT_VERSION = "extract-1"
 DECIDE_VERSION = "decide-2"
-SUMMARIZE_VERSION = "summary-1"
-TRANSLATE_VERSION = "translate-2"   # also covers REPAIR_SYSTEM and REVIEW_SYSTEM
+SUMMARIZE_VERSION = "summary-2"
+TRANSLATE_VERSION = "translate-3"   # also covers REPAIR_SYSTEM, POLISH_SYSTEM and REVIEW_SYSTEM
 
 # Appended to a chapter's prompt when its first answer had paragraph numbers past the end of the
 # source, which usually means a paragraph was split and everything after it shifted by one.
@@ -193,11 +193,24 @@ You write a short English recap of one chapter for a translator who will transla
 follow it, one at a time, without having read this one. The recap is what lets them get callbacks, \
 running jokes, who-knows-what, and the state of a scene right.
 
-- At most 120 words, terse note form.
+- The recap: at most 120 words, terse note form.
 - Use the English names from the glossary given; never Chinese characters.
 - Cover: who is present, where, what happens, anything revealed, and exactly how the chapter ends \
 (the scene, who is speaking, any cliffhanger). Mention a persona or alias a character is using.
-- Output only the recap.
+- Then the people: one line for each person in the chapter (eight at most) with something a later \
+chapter's translator needs, in this form, leaving out any part with nothing to say:
+  - Name | speech: how they talk, in a few words | calls: Other Person = "what they call them"; … | \
+learns: what they find out, reveal or come to suspect in this chapter that matters later, in one short sentence
+  The name is the glossary's English, in full. List only people with a name or codename, not a rank or a \
+nameless extra. Someone under an alias, or not yet identified, goes under the name this chapter uses, and in \
+"calls" under the name the speaker knows them by. Use American spelling. Write only what this chapter itself shows: a glossary note may know more \
+than the story has told so far, and that must not appear.
+
+Output exactly:
+RECAP
+(the recap)
+PEOPLE
+(the lines, or nothing)
 """
 
 # --------------------------------------------------------------------------- translate
@@ -235,6 +248,16 @@ yourself within the chapter.
 - A dot between name parts (克莱恩.莫雷蒂) becomes a space.
 - Fixed prayer formulas in the glossary are repeated word for word.
 
+SECRETS
+- The glossary's notes may know more than the story has told so far, such as who a stranger will turn \
+out to be. They are for choosing the right word. Never let the English show what the Chinese doesn't.
+- Keep a hint a hint. Where the Chinese is vague, ambiguous or misleading on purpose (someone, that thing, \
+a figure whose face or sex isn't given, a sentence cut short, a name left unsaid), be exactly as vague: no \
+name, he or she, or explanation that settles it. A clue planted in passing stays in passing, and stays there.
+- WHO'S WHO, when given, holds what earlier chapters showed: how each person speaks, what they call each \
+other, what they have learned. Keep voices and forms of address steady with it unless this chapter changes \
+them. It isn't complete, and is never a reason to add anything.
+
 LOST CHARACTERS
 - □ marks a character the source file lost. A lone □ is most often 祂, the pronoun for a god: write He, \
 Him, His (She, Her for a goddess), capitalized; □们 is They. Otherwise work out the word from the \
@@ -263,7 +286,8 @@ paragraph on its own line, starting with its number in brackets: `[12] Text…`.
 - Exactly one output paragraph for each input paragraph, in order. Never merge, split, skip or \
 renumber. A single-character paragraph still gets its own line, and so does a row of dots.
 - A paragraph that leads into the speech or thought in the next one (他说道：) ends with a comma after a verb of \
-speaking or thinking (He said,) and with a colon otherwise. The two are printed as one paragraph.
+speaking or thinking (He said,), with a period when it only says what the speaker does (She nodded.), and \
+with a colon otherwise. The two are printed as one paragraph.
 - [0] is the chapter title alone, in Title Case, with no "Chapter" word or number.
 - If a paragraph is purely the author addressing readers (thanks for tips, update schedules, vote \
 requests), output `[n] <omit>` for it. Use it for nothing else: a footnote that explains something in \
@@ -288,6 +312,29 @@ neighboring paragraph's English already says it; then output `[n] <omit>` again.
 yourself; if the reviewer is wrong, output the paragraph as it is now.
 """
 
+# --------------------------------------------------------------------------- polish
+
+POLISH_SYSTEM = BOOK_BRIEF + """
+
+You are the line editor of a finished English translation of one chapter. You get each numbered Chinese \
+paragraph with its English under it. Make the English read like a well-edited novel written in English, \
+and change nothing about what it says.
+
+- Fix what still sounds translated: stacked stage directions, stock gestures worded the same way every \
+time (mouths twitching, deep breaths, brows furrowing), openings that repeat, stiff connectives, \
+reactions explained after they are shown, flat or choppy rhythm.
+- Keep every action, image, joke, number and fact. Don't soften, heighten or explain. Add nothing.
+- Where the English is vague because the Chinese is, leave it exactly that vague: hints, unnamed people, \
+unfinished sentences and hidden identities are deliberate.
+- Keep the glossary's renderings, each character's voice, *italics* for thoughts, and American spelling.
+- A paragraph that leads into the speech in the next one (他说道：) is printed in one paragraph with it. It \
+may end in a comma after a verb of speaking, or be a sentence of its own; never move words between the two.
+- Leave alone what already reads well. Don't trade one good wording for another.
+
+Output only the paragraphs you change, each on one line as `[12] Text…` under its own number, never merged \
+or split. If none needs a change, output only: none
+"""
+
 # --------------------------------------------------------------------------- review
 
 REVIEW_SYSTEM = BOOK_BRIEF + """
@@ -301,6 +348,8 @@ question taken for another, a negation, a number, a tense that changes the story
 - an action, image, line or fact left out, or one added
 - an ordinary word given a glossary title it doesn't mean here, or a title given as an ordinary word
 - a pronoun for the wrong person, or a god's pronoun not capitalized
+- something the Chinese keeps vague, hidden or only hinted at (an identity, a sex, a name, a motive) that \
+the English states outright
 
 Do not report style, rhythm, word choice that keeps the meaning, idioms replaced by an English \
 equivalent, or □ (a character the source file lost). Most paragraphs of a good translation have nothing \

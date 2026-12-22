@@ -61,6 +61,7 @@ def cfg(tmp_path):
     c = Config(root=str(tmp_path))
     c.db = "t.sqlite"
     c.effort = {"translate": "medium"}
+    c.polish = c.review = False   # each has its own tests
     return c
 
 

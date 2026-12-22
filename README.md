@@ -30,16 +30,19 @@ machine translation breaks.
 | Paragraphs get skipped, merged or cut off, and nobody notices | Paragraphs go in **numbered** and must come back one for one. Missing, extra or duplicate paragraphs are exact checks, not length guesses. A side-by-side bilingual edition comes free. |
 | A model leaves Chinese in, or misses a glossary term | Every reply is **checked**: Chinese left over, empty paragraphs, required renderings missing (in any grammatical form: "Beyonders" and "pence" count for Beyonder and penny, and an entry can list other accepted forms), retired renderings used. **Only the broken paragraphs** are re-translated, with the English around them for continuity. A reply with a paragraph number past the end, which usually means one paragraph was split and the rest shifted, gets one full retry instead, since no single-paragraph fix can realign it. A chapter that can't be fixed is never saved half-done. |
 | Callbacks, running jokes and scene state get lost between chapters | Each chapter is translated with **recaps of the chapters just before it**. The recaps are written chapter by chapter, independently, so they can run in parallel and in batches, unlike a rolling summary that has to run in sequence. |
+| Someone's voice, their name for a friend, or what they know changes hundreds of chapters later | Each recap also notes, for the people in it, how they speak, what they call others and what they learned. A chapter gets a **character sheet** built from those notes (`cast.py`), only from chapters before it. |
+| The translation gives away a mystery the original keeps | The glossary notes know the whole story, so the prompts say to **keep a hint a hint** and be exactly as vague as the Chinese; the meaning review looks for slips. |
 | Fixing one name means re-running the whole book | Every output is saved under a **content key** (source + the glossary entries it uses + prompt version + model + effort). Change a rendering and only the chapters that contain it become pending. Recaps aren't part of the translation key, so a reworded recap doesn't trigger re-translation. |
 | A full book takes a lot of usage | On a plan, a run **paces itself through usage limits**: when one is hit, the chapter goes back in the queue and the run sleeps until the reset, then carries on (or stops, with `--no-wait`, and resumes when you rerun it). On the API, every stage can run as a **Message Batch** at half price. `estimate` sizes a run before you start, and it switches to measured numbers once some chapters have run. |
 | Author notes get translated as story ("PS: vote for me!") | The reader drops leave notices and afterwords, postscripts at the end of chapters, and thank-you notes in titles. The translator can mark any leftover as `<omit>`; each one gets a second opinion and is then listed as a warning, so nothing leaves the book unseen. |
 
-There's deliberately no separate English-only polish pass. With a strong translator model and a
-voice guide written for this book, a second rewrite costs as much again and adds risk of drift.
-The paragraph-level checks and repairs are where the second look goes. What those can't see is a
-sentence that is fluent, complete and wrong. `review = true` in `[run]` adds a pass for that: the
-finished chapter is compared with the Chinese for meaning, and only the paragraphs found wrong are
-redone. It's off by default, since it adds up to two requests a chapter.
+After the checks and repairs, each chapter gets two more looks, both on by default. The **polish**
+(`polish` in `[run]`) is a line edit that sees the Chinese beside the English, so it can fix what
+still sounds translated without drifting; edits that fail the checks are dropped. The **meaning
+review** (`review`) then compares the result with the Chinese for the sentence that is fluent,
+complete and wrong, and only the paragraphs found wrong are redone. If the review can't run, the
+polish is dropped too, since nobody has checked it. Together they add up to three requests a
+chapter; turn either off in `project.toml` to save usage.
 
 ## Setup
 
@@ -84,15 +87,16 @@ ingest → extract → decide → (you review) → summarize → translate → c
    goes on an avoid list, so leftovers get caught. The spreadsheet's `accept` column lists other
    forms the check should count (`pence` for penny), separated by `|`; `lotmtl check` then
    refreshes the saved warnings without translating anything again.
-4. **summarize**: writes a short English recap of every chapter, used as context for the
-   chapters after it.
+4. **summarize**: writes a short English recap of every chapter, with notes on its people, used
+   as context for the chapters after it.
 5. **translate**: translates each chapter as numbered paragraphs, using the glossary entries it
-   contains and recaps of the chapters before it, then checks and repairs the result.
+   contains, recaps of the chapters before it and the character sheet, then checks, repairs,
+   polishes and reviews the result.
 6. **check**: rechecks saved translations against the *current* glossary and lists chapters that
    are out of date.
 7. **export**: writes an EPUB with parts, a nested table of contents and a glossary appendix
-   (names only: the notes give the story away). A lead-in ending in a colon is set in one paragraph
-   with the speech after it, as English does. `--bilingual` keeps every paragraph apart and puts each Chinese paragraph above its English.
+   (names only: the notes give the story away). A lead-in that ends in a colon in the Chinese is set in one
+   paragraph with the speech after it, as English does. `--bilingual` keeps every paragraph apart and puts each Chinese paragraph above its English.
 
 A sensible first run is a small one:
 
@@ -153,7 +157,7 @@ the kind of use a plan's terms speak to; check yours before translating the whol
 
 Other `[run]` settings: `concurrency` (chapters at a time; default 1, since more just spends the
 plan's allowance faster), `wait_on_limit`, `call_timeout`, how many earlier chapters' recaps go
-with each chapter, repair rounds, `review` (the meaning check), and, for the API, the refusal fallback (a declined request is
+with each chapter, repair rounds, `polish` and `review`, and, for the API, the refusal fallback (a declined request is
 retried on a fallback model in the same call).
 
 ## Glossary statuses
@@ -178,8 +182,9 @@ lotmtl/
   mend.py       repair a damaged source: lost characters, garbled lines
   store.py      SQLite: chapters, glossary, stage outputs with their keys, batches, usage
   glossary.py   leftmost-longest matcher, word boundaries, prompt blocks, consistency checks
+  cast.py       the character sheet, from the recaps' notes on people
   prompts.py    the system prompts (static per stage, so they cache)
-  stages.py     extract / summarize / translate: prepare → finish (check, repair) → save
+  stages.py     extract / summarize / translate: prepare → finish (check, repair, polish, review) → save
   decide.py     glossary decisions in ordered batches, and the audit
   validate.py   numbered-paragraph parsing and checks
   runner.py     direct runs (paced through plan usage limits) and Message Batches (API)

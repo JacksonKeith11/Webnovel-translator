@@ -8,7 +8,7 @@ import pytest
 from lotmtl import prompts
 from lotmtl.decide import audit, decide, snippets
 from lotmtl.export import write_epub
-from lotmtl.llm import FakeBackend, ModelError
+from lotmtl.llm import FakeBackend, ModelError, UsageLimitError
 from lotmtl.runner import collect, run_direct, submit_batch
 from lotmtl.stages import make_stage
 from lotmtl.store import Term
@@ -296,9 +296,10 @@ def test_review_redoes_only_what_it_finds(cfg, store):
 
 def test_lead_in_joins_its_quote(cfg, store, tmp_path):
     ch = store.chapter(1)
-    ch.paras = ["老人说道：", "“灯灭了。”", "他说：", "雨停了。"]
+    ch.paras = ["老人说道：", "“灯灭了。”", "他说：", "雨停了。", "他点头：", "“走吧。”", "他站起来。", "“好。”"]
     store.replace_chapters([ch])
     english = "[0] Rain\n[1] The old man said,\n[2] \"The lamp is out.\"\n[3] He said:\n[4] The rain stopped."
+    english += "\n[5] He nodded.\n[6] \"Let's go.\"\n[7] He stood up.\n[8] \"All right.\""
     run_direct(make_stage("translate", cfg, store), store.chapters([1]), FakeBackend(lambda r: english),
                log=lambda *a: None)
     path = str(tmp_path / "out.epub")
@@ -307,6 +308,9 @@ def test_lead_in_joins_its_quote(cfg, store, tmp_path):
         c1 = z.read("OEBPS/c0001.xhtml").decode()
     assert '<p>The old man said, "The lamp is out."</p>' in c1
     assert "<p>He said:</p>\n<p>The rain stopped.</p>" in c1
+    # The Chinese colon says whose line it is, even when the English lead-in is a sentence.
+    assert "<p>He nodded. &quot;Let&#x27;s go.&quot;</p>" in c1.replace('"', "&quot;").replace("'", "&#x27;")
+    assert "<p>He stood up.</p>" in c1
 
 
 def test_snippets_come_from_across_the_book():
@@ -365,3 +369,76 @@ def test_newer_seeds_never_override_a_person(store, tmp_path):
     t = store.term("灯塔")
     assert (t.en, t.status, t.category, t.accept) == ("beacon", "seed", "contextual", ["light", "lamp"])
     assert store.term("灰港").en == "Ashport"
+
+
+def test_polish_then_review(cfg, store):
+    cfg.polish = cfg.review = True
+    seen = []
+
+    def h(req):
+        if req.system == prompts.POLISH_SYSTEM:
+            seen.append("polish")
+            # [1] is a good edit, [2] drops the names, [9] isn't in the chapter
+            return "[1] Rain fell the whole night through.\n[2] Somebody stood there.\n[9] Extra."
+        if req.system == prompts.REVIEW_SYSTEM:
+            seen.append("review")
+            assert "[1] 雨下了一整夜。\n    Rain fell the whole night through." in req.user
+            return "none"
+        return fake_translate(req.user)
+    run_direct(make_stage("translate", cfg, store), store.chapters([1]), FakeBackend(h), log=lambda *a: None)
+    data = store.output_data("translate", 1)
+    assert seen == ["polish", "review"] and data["polished"] == 1 and data["warnings"] == []
+    assert data["paras"][1] == "Rain fell the whole night through."
+    assert data["paras"][2].endswith("with Allen, Gray, Ashport")
+
+
+def test_polish_is_dropped_when_the_review_fails(cfg, store):
+    cfg.polish = cfg.review = True
+
+    def h(req):
+        if req.system == prompts.POLISH_SYSTEM:
+            return "[1] Rain fell the whole night through."
+        if req.system == prompts.REVIEW_SYSTEM:
+            raise ModelError("declined")
+        return fake_translate(req.user)
+    st = run_direct(make_stage("translate", cfg, store), store.chapters([1]), FakeBackend(h), log=lambda *a: None)
+    data = store.output_data("translate", 1)
+    assert st.done == 1 and data["polished"] == 0 and data["paras"][1] == "English for paragraph 1"
+    assert any("wasn't checked" in w for w in data["warnings"])
+
+    # A usage limit isn't a failed check: the chapter waits and is done whole later.
+    def limited(req):
+        if req.system == prompts.POLISH_SYSTEM:
+            raise UsageLimitError("limit", 1.0)
+        return fake_translate(req.user)
+    st = run_direct(make_stage("translate", cfg, store), store.chapters([2]), FakeBackend(limited),
+                    log=lambda *a: None, wait_on_limit=False)
+    assert st.stopped and store.output_data("translate", 2) is None
+
+
+def test_character_sheet_only_looks_back(cfg, store):
+    recaps = {
+        1: "RECAP\nAllen waits.\nPEOPLE\n- Allen Gray | speech: dry, clipped | calls: Mary = \"Sis\"; Bob = Bobby | "
+           "learns: the lamp is a trap.\n- Bob | speech: none",
+        2: "**RECAP**\nA caller.\n**PEOPLE**\n- Allen | learns: the caller lied",
+        3: "Only a recap, in the old form.",
+    }
+
+    def h(req):
+        if req.system == prompts.SUMMARIZE_SYSTEM:
+            n = next((n for n, c in ((c.gnum, c) for c in store.chapters() if c.gnum) if c.paras[0] in req.user), 3)
+            return recaps.get(n, "Nothing.")
+        return fake_translate(req.user)
+    fake = FakeBackend(h)
+    run_direct(make_stage("summarize", cfg, store), store.chapters(), fake, log=lambda *a: None)
+    chapters = [c for c in store.chapters() if c.gnum]
+    assert store.output_data("summarize", chapters[0].seq)["summary"] == "Allen waits."
+    assert store.output_data("summarize", chapters[2].seq) == {"summary": recaps[3], "people": []}
+    tr = make_stage("translate", cfg, store)
+
+    def sheet(ch):
+        return tr.prepare(ch).request.user.split("WHO'S WHO (from earlier chapters):\n")[1].split("\n\n")[0]
+    assert sheet(chapters[0]) == "(nothing yet)"
+    assert "the caller lied" not in tr.prepare(chapters[1]).request.user
+    assert sheet(chapters[2]) == ("- Allen Gray. speaks: dry, clipped. has learned: the lamp is a trap (Chapter 1); "
+                                  "the caller lied (Chapter 2)")

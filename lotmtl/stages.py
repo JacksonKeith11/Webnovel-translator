@@ -18,11 +18,12 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from . import prompts
+from .cast import cast_sheet, parse_recap
 from .config import Config
 from .epub_in import Chapter
 from .glossary import (Matcher, active_matcher, clean_zh, enforced, glossary_block,
                        glossary_fingerprint)
-from .llm import Backend, ModelError, Reply, Request
+from .llm import (Backend, BackendSetupError, ModelError, Reply, Request, UsageLimitError)
 from .mend import LOST
 from .store import Store, Term
 from .textutil import has_cjk, sha
@@ -209,10 +210,11 @@ class SummarizeStage(Stage):
         return Job(ch.seq, self.key(ch), req)
 
     def finish(self, job: Job, reply: Reply, backend: Backend) -> Outcome:
-        text = reply.text.strip()
+        text, people = parse_recap(reply.text)
         if has_cjk(text):
             raise ModelError("recap contains Chinese characters")
-        return Outcome({"summary": text}, reply.model, [reply.usage])
+        people = [p for p in people if not has_cjk(" ".join(p.values()))]
+        return Outcome({"summary": text, "people": people}, reply.model, [reply.usage])
 
 
 # --------------------------------------------------------------------- translate
@@ -223,9 +225,10 @@ class TranslateStage(Stage):
 
     The key covers the source, the glossary entries that occur in it, the prompt
     version, model and effort. It deliberately leaves out the recaps of earlier
-    chapters and the end of the last one: they help, but a reworded recap is no
-    reason to redo a chapter. The meaning review isn't in it either, so switching
-    it on applies to chapters translated from then on.
+    chapters, the character sheet made from them and the end of the last one: they
+    help, but a reworded recap is no reason to redo a chapter. The polish and the
+    meaning review aren't in it either, so switching one on or off applies to
+    chapters translated from then on.
     """
 
     name = role = "translate"
@@ -255,6 +258,17 @@ class TranslateStage(Stage):
                 missing += 1
         return ("\n\n".join(lines) or "(this is the first chapter, or no recaps yet)"), missing
 
+    def cast(self, ch: Chapter, hits: list) -> str:
+        """The character sheet for the people this chapter names, from earlier chapters only."""
+        done = self.store.outputs("summarize")
+        earlier = []
+        for s in sorted(s for s in done if s < ch.seq):
+            people = json.loads(done[s]["data"]).get("people")
+            if people:
+                earlier.append((label(self.store.chapter(s)), people))
+        names = [h.term.en for h in sorted(hits, key=lambda h: -h.count) if h.term.en]
+        return cast_sheet(earlier, names) or "(nothing yet)"
+
     def previous_end(self, ch: Chapter, chars: int = 1500) -> str:
         """The last few paragraphs of the chapter before, in English, for its voice and wording."""
         for s in self.store.story_seqs_before(ch.seq, 1):
@@ -274,6 +288,7 @@ class TranslateStage(Stage):
         recaps, missing = self.recaps(ch)
         user = (f"POSITION: {self.part_name(ch)}, {label(ch)}\n\n"
                 f"STORY SO FAR (recaps of the chapters just before this one):\n{recaps}\n\n"
+                f"WHO'S WHO (from earlier chapters):\n{self.cast(ch, hits)}\n\n"
                 f"HOW THE PREVIOUS CHAPTER ENDS IN ENGLISH (for voice and wording; do not output):\n"
                 f"{self.previous_end(ch)}\n\n"
                 f"GLOSSARY:\n{glossary_block(hits)}\n\n"
@@ -331,16 +346,69 @@ class TranslateStage(Stage):
             raise ModelError(f"{len(check.hard)} paragraph problem(s) left after "
                              + ("a full retry and " if retried else "")
                              + f"{rounds} repair round(s): {shown}")
-        reviewed = 0
+        polished = reviewed = 0
+        skipped: list[str] = []
+        plain = dict(out)
+        if self.cfg.polish:
+            try:
+                polished = self.polish(job, out, matcher, backend, usage)
+            except (UsageLimitError, BackendSetupError):
+                raise
+            except ModelError as e:
+                skipped.append(f"the English wasn't polished: {e}")
         if self.cfg.review:
-            reviewed = self.review(job, out, matcher, backend, usage, read)
+            try:
+                reviewed = self.review(job, out, matcher, backend, usage, read)
+            except (UsageLimitError, BackendSetupError):
+                raise
+            except ModelError as e:
+                # Nobody has compared the polished wording with the Chinese, so don't keep it.
+                out, polished = plain, 0
+                skipped.append(f"the meaning wasn't checked: {e}")
+        if polished or reviewed:
             check = check_translation(src, out, matcher)
-        warnings = [str(i) for i in check.issues]
+        warnings = [str(i) for i in check.issues] + skipped
         if job.ctx.get("missing_recaps"):
             warnings.append(f"translated without {job.ctx['missing_recaps']} earlier recap(s)")
         data = {"paras": [out[n] for n in range(len(src))], "repairs": rounds,
-                "retried": retried, "reviewed": reviewed, "warnings": warnings}
+                "retried": retried, "polished": polished, "reviewed": reviewed, "warnings": warnings}
         return Outcome(data, reply.model, usage, warnings)
+
+    @staticmethod
+    def side_by_side(job: Job, out: dict[int, str]) -> str:
+        """The finished chapter, each Chinese paragraph with its English, for an editor's prompt."""
+        src: list[str] = job.ctx["source"]
+        pairs = "\n".join(f"[{n}] {src[n]}\n    {out[n]}" for n in range(len(src)))
+        return (f"GLOSSARY:\n{job.ctx['glossary']}\n\nCHAPTER (each Chinese paragraph, then its "
+                f"English):\n{pairs}")
+
+    @staticmethod
+    def no_worse(src: str, new: str, old: str, matcher: Matcher) -> bool:
+        """Whether a reworded paragraph passes the checks at least as well as the one it replaces."""
+        one = check_translation([src], {0: new}, matcher)
+        return not one.hard and len(one.issues) <= len(check_translation([src], {0: old}, matcher).issues)
+
+    def polish(self, job: Job, out: dict[int, str], matcher: Matcher, backend: Backend,
+               usage: list[dict]) -> int:
+        """Have the finished chapter's English edited to read like a novel. Returns how many
+        paragraphs changed. An edit that fails the checks, or loses much of a paragraph's
+        length, is dropped for the wording it was to replace."""
+        src: list[str] = job.ctx["source"]
+        edit = backend.complete(Request(self.model, prompts.POLISH_SYSTEM, self.side_by_side(job, out),
+                                        max_tokens=32000, effort=self.effort))
+        usage.append(edit.usage)
+        new, dups = parse_numbered(edit.text)
+        changed = 0
+        for n, text in new.items():
+            if not 0 < n < len(src) or n in dups or out[n] == OMIT or fixed_line(src[n]) is not None:
+                continue
+            words = len(out[n].split())
+            if text in (out[n], "", OMIT) or (words >= 12 and len(text.split()) < 0.6 * words):
+                continue
+            if self.no_worse(src[n], text, out[n], matcher):
+                out[n] = text
+                changed += 1
+        return changed
 
     def review(self, job: Job, out: dict[int, str], matcher: Matcher, backend: Backend,
                usage: list[dict], read) -> int:
@@ -348,11 +416,8 @@ class TranslateStage(Stage):
         paragraphs found wrong. Returns how many changed. A redone paragraph that fails the
         checks is dropped for the one it was to replace, so a review never costs a chapter."""
         src: list[str] = job.ctx["source"]
-        pairs = "\n".join(f"[{n}] {src[n]}\n    {out[n]}" for n in range(len(src)))
         look = backend.complete(Request(
-            self.model, prompts.REVIEW_SYSTEM,
-            f"GLOSSARY:\n{job.ctx['glossary']}\n\nCHAPTER (each Chinese paragraph, then its "
-            f"English):\n{pairs}", max_tokens=16000, effort=self.effort))
+            self.model, prompts.REVIEW_SYSTEM, self.side_by_side(job, out), max_tokens=16000, effort=self.effort))
         usage.append(look.usage)
         notes, _ = parse_numbered(look.text)
         found = [Issue(n, "meaning", why, False) for n, why in sorted(notes.items())
@@ -367,9 +432,7 @@ class TranslateStage(Stage):
         for n in targets:
             if n not in fixed or fixed[n] == out[n] or fixed[n] == OMIT:
                 continue
-            one = check_translation([src[n]], {0: fixed[n]}, matcher)
-            was = check_translation([src[n]], {0: out[n]}, matcher)
-            if not one.hard and len(one.issues) <= len(was.issues):
+            if self.no_worse(src[n], fixed[n], out[n], matcher):
                 out[n] = fixed[n]
                 changed += 1
         return changed

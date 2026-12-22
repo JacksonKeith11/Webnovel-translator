@@ -15,7 +15,7 @@ from .store import TERM_ACTIVE, Store
 from .validate import OMIT
 
 # Part of what a caller compares to know its copy is current; bump when the layout changes.
-EXPORT_VERSION = "export-2"
+EXPORT_VERSION = "export-3"
 
 CSS = """\
 body { font-family: serif; line-height: 1.5; margin: 0 4%; }
@@ -37,9 +37,10 @@ def inline(text: str) -> str:
 
 def joins_next(src: str, en: str, next_src: str, next_en: str) -> bool:
     """Whether a lead-in and the quote after it belong in one paragraph. Chinese novels put
-    他说道： and the speech on separate lines; English sets them together."""
-    return (src.rstrip().endswith(("：", ":")) and next_src.lstrip()[:1] in "“‘「『\"'"
-            and en.rstrip()[-1:] in (",", ":", "—") and next_en.lstrip()[:1] in "\"“'‘*")
+    他说道： and the speech on separate lines; English sets them together, or the speech seems to be
+    someone else's. The Chinese colon decides it, however the English lead-in ends (She nodded.)."""
+    return bool(src.rstrip().endswith(("：", ":")) and next_src.lstrip()[:1] in tuple("“‘「『\"'")
+                and en.strip() and next_en.lstrip()[:1] in tuple("\"“'‘*"))
 
 
 def _page(title: str, body: str) -> str:

@@ -29,8 +29,8 @@ TOKENS_PER_ZH_CHAR = 1.2      # Chinese source text
 OUT_TOKENS_PER_ZH_CHAR = 0.85  # English translation of it
 THINKING_SHARE = {"low": 0.1, "medium": 0.3, "high": 0.6, "xhigh": 1.0, "max": 1.5}
 SYSTEM_TOKENS = 1800           # cached after the first request
-PER_CHAPTER_EXTRA_IN = {"extract": 300, "summarize": 400, "translate": 1200}
-OUT_FIXED = {"extract": 400, "summarize": 220}
+PER_CHAPTER_EXTRA_IN = {"extract": 300, "summarize": 400, "translate": 2000}
+OUT_FIXED = {"extract": 400, "summarize": 450}
 
 
 @dataclass

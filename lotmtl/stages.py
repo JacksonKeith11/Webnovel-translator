@@ -17,7 +17,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
-from . import prompts
+from . import prompts, taste
 from .cast import cast_sheet, parse_recap
 from .clean import Cleaned, clean
 from .config import Config
@@ -237,8 +237,8 @@ class TranslateStage(Stage):
     name = role = "translate"
     SECTION = 25   # paragraphs polished at a time: given a whole chapter, an editor changes far less
     AROUND = 6     # paragraphs shown on each side of them
-    # What to tell the translator of a chapter about style, such as taste.guidance; asked as the
-    # chapter starts. Not in the key: it is for the chapters translated from then on.
+    # What to tell the translator of a chapter about style, asked as the chapter starts; by default,
+    # the project's style (cfg.style). Not in the key: it is for the chapters translated from then on.
     style: Callable[[Chapter], str] | None = None
 
     def source(self, ch: Chapter) -> list[str]:
@@ -312,7 +312,7 @@ class TranslateStage(Stage):
     def prepare(self, ch: Chapter, style: str | None = None) -> Job:
         src = self.source(ch)
         if style is None:
-            style = self.style(ch) if self.style else ""
+            style = self.style(ch) if self.style else taste.guidance([], {}, ch.seq, self.cfg.style)
         hits = self.matcher.hits("\n".join(src))
         recaps, missing = self.recaps(ch)
         echoes, echoed = self.echoes(ch)

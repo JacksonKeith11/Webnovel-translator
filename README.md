@@ -159,6 +159,9 @@ folder, without saving a session. If `claude auth status` shows an API key rathe
 account, `doctor` warns you, because those calls would bill to the API. A large scripted run is
 the kind of use a plan's terms speak to; check yours before translating the whole book.
 
+`[run] style` is how free the English is: "freer" (the default) puts natural English first, "closer" stays
+near the Chinese's images and phrasing. It applies to chapters translated from then on.
+
 Other `[run]` settings: `concurrency` (chapters at a time; default 1, since more just spends the
 plan's allowance faster), `wait_on_limit`, `call_timeout`, how many earlier chapters' recaps go
 with each chapter, repair rounds, `polish` and `review`, and, for the API, the refusal fallback (a declined request is

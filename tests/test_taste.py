@@ -10,8 +10,8 @@ from lotmtl.stages import make_stage
 LINE = "雨水顺着灯塔的石墙往下流，老人提着灯慢慢走上台阶，没有回头看一眼。"   # 30 characters
 
 
-def pair(n, kind="style", seq=1, a="closer", b="freer"):
-    return {"id": f"p{n}", "kind": kind, "seq": seq, "first": n * 10, "last": n * 10 + 4, "zh": ["雨。"],
+def pair(n, seq=1, a="closer", b="freer"):
+    return {"id": f"p{n}", "seq": seq, "first": n * 10, "last": n * 10 + 4, "zh": ["雨。"],
             "a": [f"A{n}"], "b": [f"B{n}"], "a_is": a, "b_is": b}
 
 
@@ -43,16 +43,16 @@ def test_what_counts_as_a_clear_lead():
 
 
 def test_guidance():
-    pairs = [pair(n) for n in range(6)] + [pair(6, seq=9), pair(7, "model", a="m1", b="m2")]
+    pairs = [pair(n) for n in range(6)] + [pair(6, seq=9), pair(7, a="m1", b="m2")]
     assert taste.guidance(pairs, {}, 5) == "" and taste.guidance(pairs, {"p0": {"pick": "same"}}, 5) == ""
     picks = {f"p{n}": {"pick": "b"} for n in range(5)}
     picks |= {"p6": {"pick": "b"}, "p7": {"pick": "a", "why": "less stiff"}}
-    assert taste.tally(pairs, picks, "style") == {"same": 0, "closer": 0, "freer": 6}
+    assert taste.tally(pairs, picks) == {"same": 0, "closer": 0, "freer": 6}
     text = taste.guidance(pairs, picks, 5)
     assert taste.LEAN["freer"] in text and "They preferred: B4\n  To: A4" in text
     assert "They preferred: A7\n  To: B7\n  Because: less stiff" in text
     assert text.count("They preferred") == taste.EXAMPLES and "B6" not in text   # chapter 9 is still to come
-    assert taste.guidance(pairs, picks, 1) == "" and "m1" not in text
+    assert "They preferred" not in taste.guidance(pairs, picks, 1) and "m1" not in text
     # One against a clear lean isn't shown, unless the reader said why.
     pairs.append(pair(8, seq=9))
     picks |= {"p5": {"pick": "a"}, "p8": {"pick": "b"}}
@@ -95,3 +95,19 @@ def test_the_style_reaches_each_chapter_without_redoing_any(cfg, store):
     job = tr.prepare(ch)
     assert "STYLE FOR 2\n\nCHAPTER (" in job.request.user and "STYLE" not in plain
     assert tr.key(ch) == job.key == key
+
+
+def test_the_default_style_holds_until_the_picks_clearly_favor_another(cfg, store):
+    ch = store.chapter(2)
+    assert cfg.style == "freer" and taste.LEAN["freer"] in make_stage("translate", cfg, store).prepare(ch).request.user
+    text = taste.guidance([], {}, 1, "freer")
+    assert taste.LEAN["freer"] in text and "compared" not in text
+    pairs = [pair(n) for n in range(5)]
+    picks = {f"p{n}": {"pick": "a"} for n in range(4)}
+    text = taste.guidance(pairs, picks, 5, "freer")   # four of four isn't clear yet
+    assert taste.LEAN["freer"] in text and "They preferred" not in text
+    picks["p4"] = {"pick": "a"}
+    text = taste.guidance(pairs, picks, 5, "freer")
+    assert taste.LEAN["closer"] in text and taste.LEAN["freer"] not in text and "They preferred: A4" in text
+    cfg.style = ""
+    assert "READER'S TASTE" not in make_stage("translate", cfg, store).prepare(ch).request.user

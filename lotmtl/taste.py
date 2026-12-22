@@ -1,13 +1,14 @@
 """The taste test: a reader picks between two versions of a passage without knowing which is which.
 
-Two questions are asked this way. "model" pairs differ only in the model that wrote them. "style" pairs
-differ in a direction given to the same model: stay near the Chinese, or put natural English first. The
-picks then go to the translator as examples, with the reader's reasons, for the chapters that follow.
+The versions come from the same model and differ in the direction it was given: stay near the Chinese, or
+put natural English first. The picks then go to the translator as examples, with the reader's reasons, for
+the chapters that follow. Until they clearly favor one style, the translator keeps to a default.
 Nothing here asks the model anything: TranslateStage.passage writes a version, and the caller keeps the
 pairs and the picks.
 
-A pair is a dict: id, kind ("model" or "style"), seq (its chapter), first and last (paragraphs), zh, a
-and b (the two versions, each a list of printed paragraphs), a_is and b_is (a model, or a key of STYLES).
+A pair is a dict: id, seq (its chapter), first and last (paragraphs), zh, a
+and b (the two versions, each a list of printed paragraphs), a_is and b_is (keys of STYLES; a pair from
+when the test also compared models has model names there, and serves only as an example).
 A pick is a dict: pick ("a", "b" or "same") and why (the reader's words, may be empty).
 """
 from __future__ import annotations
@@ -29,9 +30,11 @@ STYLES = {
              "and fact still stays.",
 }
 LEAN = {
-    "closer": "Overall they like the English to stay close to the Chinese: its images, set phrases and order "
-              "of ideas.",
-    "freer": "Overall they like natural English best, recast freely, even where a Chinese image is lost.",
+    "closer": "They want English that stays close to the Chinese: keep the author's images, set phrases and "
+              "order of ideas wherever the English is still correct, even if a turn of phrase sounds a little "
+              "foreign.",
+    "freer": "They want natural English first: recast sentences freely, and use the phrase an English novelist "
+             "would, even where a Chinese image is lost. Every action, line of dialogue and fact still stays.",
 }
 PARAS = (4, 9)        # paragraphs in a passage
 CHARS = (150, 350)    # and Chinese characters
@@ -83,16 +86,12 @@ def printed(src: list[str], english: list[str]) -> list[str]:
     return out
 
 
-def tally(pairs: list[dict], picks: dict[str, dict], kind: str) -> dict[str, int]:
-    """How often each version of one kind of pair was picked, and "same"."""
-    count = {"same": 0}
+def tally(pairs: list[dict], picks: dict[str, dict]) -> dict[str, int]:
+    """How often each style was picked, and "same"."""
+    count = {"same": 0, **{name: 0 for name in STYLES}}
     for p in pairs:
-        if p["kind"] != kind:
-            continue
-        for side in ("a_is", "b_is"):
-            count.setdefault(p[side], 0)
         pick = picks.get(p["id"], {}).get("pick")
-        if pick:
+        if pick and p["a_is"] in STYLES:
             count["same" if pick == "same" else p[f"{pick}_is"]] += 1
     return count
 
@@ -107,32 +106,32 @@ def winner(count: dict[str, int]) -> str | None:
     return ranked[0][1] if by_chance <= CHANCE else None
 
 
-def guidance(pairs: list[dict], picks: dict[str, dict], seq: int) -> str:
-    """What the picks tell the translator of chapter `seq`, or "" if nothing yet. Passages come only
-    from chapters before it, so an example can't give away what's to come."""
+def guidance(pairs: list[dict], picks: dict[str, dict], seq: int, default: str = "") -> str:
+    """What to tell the translator of chapter `seq` about style: the one the picks clearly favor,
+    or else `default` (a key of STYLES, or ""), and a few of the picks. Passages come only from
+    chapters before it, so an example can't give away what's to come."""
+    lean = winner(tally(pairs, picks)) or default
     judged = [(p, picks[p["id"]]) for p in pairs
               if p["seq"] < seq and picks.get(p["id"], {}).get("pick") in ("a", "b")]
-    if not judged:
+
+    def fits(p: dict, pick: dict) -> bool:
+        return not lean or p[f"{pick['pick']}_is"] == lean
+
+    # A pick against the style in use, with no reason given, would only blur it.
+    fit = [(i, (p, pick)) for i, (p, pick) in enumerate(judged) if pick.get("why") or fits(p, pick)]
+    best = sorted(fit, key=lambda x: (bool(x[1][1].get("why")), fits(*x[1]), x[0]), reverse=True)[:EXAMPLES]
+    if not lean and not best:
         return ""
-    lean = winner(tally(pairs, picks, "style"))
-
-    def worth(item: tuple[int, tuple[dict, dict]]) -> tuple:
-        i, (p, pick) = item
-        chosen = p[f"{pick['pick']}_is"]
-        return (bool(pick.get("why")), p["kind"] == "style" and (lean is None or chosen == lean), i)
-
-    # A pick against a clear lean, with no reason given, would only blur it.
-    fit = [(i, (p, pick)) for i, (p, pick) in enumerate(judged)
-           if pick.get("why") or p["kind"] != "style" or lean in (None, p[f"{pick['pick']}_is"])]
-    best = sorted(sorted(fit, key=worth, reverse=True)[:EXAMPLES])
-    lines = ["THE READER'S TASTE (they compared two versions of passages from earlier chapters, not knowing "
-             "which was which):"]
+    lines = ["THE READER'S TASTE"]
     if lean:
         lines.append(LEAN[lean])
-    for _, (p, pick) in best:
+    if best:
+        lines.append("They compared two versions of passages from earlier chapters, not knowing which was which:")
+    for _, (p, pick) in sorted(best, key=lambda x: x[0]):
         yes, no = (p["a"], p["b"]) if pick["pick"] == "a" else (p["b"], p["a"])
         lines.append(f"- Chinese: {' / '.join(p['zh'])}\n  They preferred: {' / '.join(yes)}\n"
                      f"  To: {' / '.join(no)}" + (f"\n  Because: {pick['why']}" if pick.get("why") else ""))
-    lines.append("Let this guide wording and rhythm wherever the meaning is safe. The passages are examples of "
-                 "style only: take no facts from them, and the glossary and every other rule still hold.")
+    lines.append("Let this guide wording and rhythm wherever the meaning is safe; the glossary and every other "
+                 "rule still hold." + (" The passages are examples of style only: take no facts from them."
+                                       if best else ""))
     return "\n".join(lines)

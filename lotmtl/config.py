@@ -27,6 +27,7 @@ class Config:
     repair_rounds: int = 2
     polish: bool = True             # an edit of each finished chapter's English (more usage)
     review: bool = True             # then a comparison with the Chinese for meaning (more usage)
+    style: str = "freer"            # freer (natural English first) | closer (to the Chinese) | ""
     refusal_fallback: bool = True
     decide_batch_size: int = 30
 
@@ -62,11 +63,13 @@ def load(path: str = "project.toml") -> Config:
     for k in ("refusal_fallback", "wait_on_limit", "polish", "review"):
         if k in run:
             setattr(cfg, k, bool(run[k]))
-    for k in ("backend", "claude_bin"):
+    for k in ("backend", "claude_bin", "style"):
         if k in run:
             setattr(cfg, k, str(run[k]))
     if cfg.backend not in ("claude-code", "api"):
         raise SystemExit(f'[run] backend must be "claude-code" or "api", not {cfg.backend!r}')
+    if cfg.style not in ("freer", "closer", ""):
+        raise SystemExit(f'[run] style must be "freer", "closer" or "", not {cfg.style!r}')
     unknown = set(cfg.models) - set(ROLES)
     if unknown:
         raise SystemExit(f"unknown model role(s) in [models]: {', '.join(sorted(unknown))}")

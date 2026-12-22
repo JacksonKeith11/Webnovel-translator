@@ -43,5 +43,7 @@ polish = true            # edit each finished chapter's English to read like a n
                          # paragraphs at a time: three to five more requests a chapter
 review = true            # then check it against the Chinese for meaning, and redo what is wrong:
                          # two more requests a chapter at most
+style = "freer"          # "freer" puts natural English first, "closer" stays near the Chinese's
+                         # images and phrasing, "" asks for neither; applies to new chapters
 refusal_fallback = true  # api backend: retry a declined request on a fallback model
 decide_batch_size = 30   # candidates per glossary decision request

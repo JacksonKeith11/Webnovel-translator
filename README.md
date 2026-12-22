@@ -1,7 +1,8 @@
 # lotm-translator
 
 A translation pipeline for **Lord of the Mysteries** (诡秘之主): Chinese EPUB in, English EPUB out,
-with names and terms held consistent across all ~1,400 chapters.
+with names and terms held consistent across all ~1,400 chapters. It takes other Chinese novels too: set
+`title_zh` in `project.toml`, and the book is described to the model from its own opening instead.
 
 It runs on your **Claude plan** by default: each request goes through Claude Code (`claude -p`) on
 your computer and counts against your plan's usage, with no API key and no per-token bill. It can
@@ -34,9 +35,10 @@ machine translation breaks.
 | Callbacks, running jokes and scene state get lost between chapters | Each chapter is translated with **recaps of the chapters just before it**. The recaps are written chapter by chapter, independently, so they can run in parallel and in batches, unlike a rolling summary that has to run in sequence. |
 | Someone's voice, their name for a friend, or what they know changes hundreds of chapters later | Each recap also notes, for the people in it, how they speak, what they call others and what they learned. A chapter gets a **character sheet** built from those notes (`cast.py`), only from chapters before it. |
 | The translation gives away a mystery the original keeps | The glossary notes know the whole story, so the prompts say to **keep a hint a hint** and be exactly as vague as the Chinese; the meaning review looks for slips. |
-| Fixing one name means re-running the whole book | Every output is saved under a **content key** (source + the glossary entries it uses + prompt version + model + effort). Change a rendering and only the chapters that contain it become pending. Recaps aren't part of the translation key, so a reworded recap doesn't trigger re-translation. |
+| Fixing one name means re-running the whole book | Every output is saved under a **content key** (source + the glossary entries it uses + prompt version + model + effort). Change a rendering and only the chapters that contain it become pending, and of those only the **paragraphs that don't follow it** are sent back; a chapter whose English already does is passed without a request. Recaps aren't part of the translation key, so a reworded recap doesn't trigger re-translation. |
+| The connection drops, or Claude has a fault | Not the chapter's failure: it goes back in the queue and the run **tries again every few minutes**. A reply that can't be read costs its chapter one try, never the run. |
 | A full book takes a lot of usage | On a plan, a run **paces itself through usage limits**: when one is hit, the chapter goes back in the queue and the run sleeps until the reset, then carries on (or stops, with `--no-wait`, and resumes when you rerun it). On the API, every stage can run as a **Message Batch** at half price. `estimate` sizes a run before you start, and it switches to measured numbers once some chapters have run. |
-| Author notes get translated as story ("PS: vote for me!") | The reader drops leave notices and afterwords, postscripts at the end of chapters, and thank-you notes in titles. The translator can mark any leftover as `<omit>`; each one gets a second opinion and is then listed as a warning, so nothing leaves the book unseen. |
+| Author notes get translated as story ("PS: vote for me!") | The reader drops leave notices and afterwords, postscripts at the end of chapters, and thank-you notes in titles. A "PS" that opens a chapter takes only itself, not the story under it. The translator can mark any leftover as `<omit>`; each one gets a second opinion and is then listed as a warning, so nothing leaves the book unseen. |
 
 After the checks and repairs, each chapter gets two more looks, both on by default. The **polish**
 (`polish` in `[run]`) is a line edit that sees the Chinese beside the English, so it can fix what
@@ -44,9 +46,10 @@ still sounds translated without drifting; edits that fail the checks are dropped
 paragraphs at a time, because an editor given the whole chapter changes far less. The **meaning
 review** (`review`) then compares the result with the Chinese for the sentence that is fluent,
 complete and wrong (a misread idiom, the wrong he or she, a memory told as if it were happening), and
-only the paragraphs found wrong are redone. If the review can't run, the
-polish is dropped too, since nobody has checked it. Together they add up to about seven requests a
-chapter; turn either off in `project.toml` to save usage.
+only the paragraphs found wrong are redone. It takes about 35 paragraphs at a time and answers in a fixed
+form, so a muddled reply can't pass for "no mistakes"; if one can't be read twice running, the
+polish of that section is dropped, since nobody has checked it. Together they add about five to eight
+requests a chapter; turn either off in `project.toml` to save usage.
 
 ## Setup
 
@@ -130,7 +133,7 @@ With the API backend, add `--batch` to `extract`, `summarize` and `translate` fo
 run `lotmtl batch collect` once each batch has ended (usually within an hour).
 
 Selections: `1-50` means running chapter numbers across the book (the book's own 第N章 numbering
-restarts in every part), `p3` means a whole part, and `s1440-s1447` means document positions
+restarts in every part, and may count 章, 回, 节, 话 or plain numbers), `p3` means a whole part, and `s1440-s1447` means document positions
 (handy for the side stories). `lotmtl chapters` lists everything.
 
 ## Settings
@@ -185,7 +188,7 @@ automatic check doesn't demand the rendering. The model sets it when it decides 
 
 ```
 lotmtl/
-  epub_in.py    read the EPUB; classify chapters, notes, side stories; strip author postscripts
+  epub_in.py    read the EPUB; find how it numbers chapters; tell chapters, prologues, side stories and notes apart
   mend.py       repair a damaged source: lost characters, garbled lines
   clean.py      take out adverts, leftover HTML and vote requests
   store.py      SQLite: chapters, glossary, stage outputs with their keys, batches, usage
@@ -193,8 +196,9 @@ lotmtl/
   echoes.py     long sentences that come back in a later chapter
   cast.py       the character sheet, from the recaps' notes on people
   taste.py      the taste test: blind pairs of passages, and what a reader's picks tell the translator
-  prompts.py    the system prompts (static per stage, so they cache)
-  stages.py     extract / summarize / translate: prepare → finish (check, repair, polish, review) → save
+  prompts.py    the system prompts (static per stage, so they cache), and their form for other books
+  stages.py     extract / summarize / translate: prepare → finish (check, repair, polish, review) → save;
+                what a glossary change calls for
   decide.py     glossary decisions in ordered batches, and the audit
   validate.py   numbered-paragraph parsing and checks
   runner.py     direct runs (paced through plan usage limits) and Message Batches (API)

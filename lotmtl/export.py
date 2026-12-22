@@ -10,12 +10,12 @@ import uuid
 import zipfile
 from dataclasses import dataclass
 
-from .epub_in import Chapter
+from .epub_in import STORY_TITLE, Chapter
 from .store import TERM_ACTIVE, Store
 from .validate import OMIT
 
 # Part of what a caller compares to know its copy is current; bump when the layout changes.
-EXPORT_VERSION = "export-3"
+EXPORT_VERSION = "export-4"
 
 CSS = """\
 body { font-family: serif; line-height: 1.5; margin: 0 4%; }
@@ -64,6 +64,8 @@ class Item:
 def heading(ch: Chapter, title_en: str) -> str:
     if ch.kind == "chapter":
         return f"Chapter {ch.gnum}: {title_en}" if title_en else f"Chapter {ch.gnum}"
+    if title_en and STORY_TITLE.match(ch.title):
+        return title_en   # Prologue, Epilogue, Interlude
     return f"Side Story: {title_en}" if title_en else "Side Story"
 
 
@@ -84,6 +86,7 @@ def write_epub(store: Store, path: str, seqs: list[int], *, title: str, author: 
         paras = json.loads(row["data"])["paras"]
         if ch.part != current_part:
             current_part = ch.part
+        if ch.part and f"part{ch.part}.xhtml" not in files:   # part 0 is a book, or a stretch, without parts
             t = store.term(ch.part_title)
             pname = f"Part {ch.part}" + (f": {t.en}" if t and t.en else
                                           (f": {ch.part_title}" if ch.part_title else ""))

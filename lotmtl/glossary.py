@@ -231,6 +231,18 @@ def english_present(en: str, text: str, also=()) -> bool:
                for r in (en, *(also or ())) if r and r.strip())
 
 
+def rendered(en: str, text: str, also=()) -> bool:
+    """Whether a rendering appears with its capitals (Storm, not storm), or in another accepted form."""
+    if english_present("", text, also):
+        return True
+    def capitals(s: str) -> list[bool]:
+        words = re.findall(r"[A-Za-z]+", s)
+        return [w[0].isupper() for w in (words[1:] if len(words) > 1 and words[0].lower() == "the" else words)]
+    want = capitals(en)
+    return any(all(h or not w for w, h in zip(want, capitals(m.group())))
+               for m in re.finditer(rendering_pattern(en), text, re.IGNORECASE))
+
+
 def split_dotted(zh: str) -> list[str] | None:
     parts = re.split(f"[{re.escape(NAME_DOTS)}]", zh)
     return parts if len(parts) > 1 and all(parts) else None

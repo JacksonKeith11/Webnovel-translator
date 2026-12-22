@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from . import prompts
 from .config import Config
 from .glossary import CONTEXTUAL, clean_zh, composed_name, shared_renderings, split_dotted
-from .llm import Backend, Request
+from .llm import Backend, ModelError, Request
 from .store import TERM_ACTIVE, TERM_LOCKED, Store, Term
 
 
@@ -22,6 +22,22 @@ class DecideStats:
     rejected: int = 0
     composed: int = 0
     batches: int = 0
+
+
+def ask(store: Store, backend: Backend, req: Request) -> dict:
+    """Send a request whose reply is JSON, once more if it can't be read."""
+    for last in (False, True):
+        reply = backend.complete(req)
+        store.log_usage("decide", reply.model, reply.usage, batch=False)
+        try:
+            return reply.json()
+        except ModelError:
+            if last:
+                raise
+
+
+def system(cfg: Config, store: Store, prompt: str) -> str:
+    return prompts.for_book(prompt, cfg.title_zh, store.meta("about", ""))
 
 
 def snippets(zh: str, texts: list[tuple[int, str]], first_seq: int | None,
@@ -52,8 +68,8 @@ def related(t: Term, decided: dict[str, Term], limit: int = 12) -> list[Term]:
     return out[:limit]
 
 
-def build_request(cfg: Config, batch: list[Term], decided: dict[str, Term],
-                  texts: list[tuple[int, str]], ask: str = "") -> Request:
+def build_request(cfg: Config, store: Store, batch: list[Term], decided: dict[str, Term],
+                  texts: list[tuple[int, str]], first: str = "") -> Request:
     blocks, rel_seen, rel_lines = [], set(), []
     for t in batch:
         lines = [f"- {t.zh}  (occurs {t.freq}× in {t.chapters} chapter(s); extractor says: "
@@ -68,11 +84,11 @@ def build_request(cfg: Config, batch: list[Term], decided: dict[str, Term],
             if d.zh not in rel_seen:
                 rel_seen.add(d.zh)
                 rel_lines.append(f"{d.zh} = {d.en}" + (f"  — {d.note}" if d.note else ""))
-    user = ((ask + "\n\n" if ask else "") + "ALREADY DECIDED, RELATED TO THESE CANDIDATES:\n"
+    user = ((first + "\n\n" if first else "") + "ALREADY DECIDED, RELATED TO THESE CANDIDATES:\n"
             + ("\n".join(rel_lines) or "(none)")
             + "\n\nCANDIDATES:\n" + "\n".join(blocks)
             + "\n\nReturn one decision for every candidate, with zh copied exactly.")
-    return Request(cfg.model("decide"), prompts.DECIDE_SYSTEM, user, max_tokens=32000,
+    return Request(cfg.model("decide"), system(cfg, store, prompts.DECIDE_SYSTEM), user, max_tokens=32000,
                    effort=cfg.effort.get("decide"), schema=prompts.DECIDE_SCHEMA)
 
 
@@ -141,9 +157,8 @@ def decide(cfg: Config, store: Store, backend: Backend, limit: int | None = None
                 rest.append(t)
         if not batch:
             batch, rest = rest[:size], rest[size:]
-        reply = backend.complete(build_request(cfg, batch, decided, texts))
-        store.log_usage("decide", reply.model, reply.usage, batch=False)
-        skipped = apply_decisions(store, batch, reply.json(), decided, stats)
+        found = ask(store, backend, build_request(cfg, store, batch, decided, texts))
+        skipped = apply_decisions(store, batch, found, decided, stats)
         stats.batches += 1
         log(f"batch {stats.batches}: {len(batch) - len(skipped)} decided"
             + (f", {len(skipped)} skipped (left as candidates)" if skipped else "")
@@ -194,11 +209,10 @@ def flag_contextual(cfg: Config, store: Store, backend: Backend, size: int = 200
         batch = old[i:i + size]
         user = "TERMS:\n" + "\n".join(
             f"{t.zh} = {t.en}  [{t.category}]" + (f"  — {t.note}" if t.note else "") for t in batch)
-        reply = backend.complete(Request(cfg.model("decide"), prompts.CONTEXTUAL_SYSTEM, user,
-                                         max_tokens=8000, effort=cfg.effort.get("decide"),
-                                         schema=prompts.CONTEXTUAL_SCHEMA))
-        store.log_usage("decide", reply.model, reply.usage, batch=False)
-        ordinary = set(reply.json().get("contextual", []))
+        reply = ask(store, backend, Request(cfg.model("decide"), system(cfg, store, prompts.CONTEXTUAL_SYSTEM),
+                                            user, max_tokens=8000, effort=cfg.effort.get("decide"),
+                                            schema=prompts.CONTEXTUAL_SCHEMA))
+        ordinary = set(reply.get("contextual", []))
         for t in batch:
             if t.zh in ordinary and t.category != CONTEXTUAL:
                 t.category = CONTEXTUAL
@@ -229,13 +243,12 @@ def settle_shared(cfg: Config, store: Store, backend: Backend) -> tuple[int, lis
         batch = [t for _, _, ours in part for t in ours]
         before = {t.zh: t.en for t in batch}
         decided = {t.zh: t for t in store.terms(TERM_ACTIVE) if t.en and t.zh not in before}
-        ask = prompts.SHARED_NOTE + "\n" + "\n".join(
+        first = prompts.SHARED_NOTE + "\n" + "\n".join(
             f"- {', '.join(t.zh for t in ours)} now render(s) as {group[0].en!r}, the same as "
             + ", ".join(t.zh + (f" ({t.note})" if t.note else "") for t in group if t not in ours)
             for _, group, ours in part)
-        reply = backend.complete(build_request(cfg, batch, decided, texts, ask))
-        store.log_usage("decide", reply.model, reply.usage, batch=False)
-        apply_decisions(store, batch, reply.json(), decided, DecideStats())
+        reply = ask(store, backend, build_request(cfg, store, batch, decided, texts, first))
+        apply_decisions(store, batch, reply, decided, DecideStats())
         for t in batch:
             now = store.term(t.zh)
             if now.en != before[t.zh]:

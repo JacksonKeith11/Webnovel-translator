@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS outputs (
     data       TEXT NOT NULL,            -- JSON, stage-specific
     model      TEXT NOT NULL DEFAULT '',
     usage      TEXT NOT NULL DEFAULT '{}',
+    made       TEXT NOT NULL DEFAULT '',  -- JSON, what the key was made from (Stage.made), '' if not known
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (stage, seq)
 );
@@ -134,6 +135,8 @@ class Store:
             self.conn.execute("ALTER TABLE terms ADD COLUMN accept TEXT NOT NULL DEFAULT '[]'")
         if "version" not in cols:
             self.conn.execute("ALTER TABLE terms ADD COLUMN version TEXT NOT NULL DEFAULT ''")
+        if "made" not in {r[1] for r in self.conn.execute("PRAGMA table_info(outputs)")}:
+            self.conn.execute("ALTER TABLE outputs ADD COLUMN made TEXT NOT NULL DEFAULT ''")
         self.conn.commit()
         self._lock = threading.RLock()
         self._binding = None
@@ -277,13 +280,15 @@ class Store:
     def outputs(self, stage: str) -> dict[int, sqlite3.Row]:
         return {r["seq"]: r for r in self.q("SELECT * FROM outputs WHERE stage=?", (stage,))}
 
-    def save_output(self, stage: str, seq: int, key: str, data, model: str, usage: dict) -> None:
+    def save_output(self, stage: str, seq: int, key: str, data, model: str, usage: dict,
+                    made: dict | None = None) -> None:
         with self.tx() as c:
             c.execute(
-                """INSERT INTO outputs (stage, seq, key, data, model, usage) VALUES (?,?,?,?,?,?)
+                """INSERT INTO outputs (stage, seq, key, data, model, usage, made) VALUES (?,?,?,?,?,?,?)
                    ON CONFLICT(stage, seq) DO UPDATE SET key=excluded.key, data=excluded.data,
-                     model=excluded.model, usage=excluded.usage, created_at=datetime('now')""",
-                (stage, seq, key, json.dumps(data, ensure_ascii=False), model, json.dumps(usage)),
+                     model=excluded.model, usage=excluded.usage, made=excluded.made, created_at=datetime('now')""",
+                (stage, seq, key, json.dumps(data, ensure_ascii=False), model, json.dumps(usage),
+                 json.dumps(made, ensure_ascii=False) if made else ""),
             )
 
     def update_output_data(self, stage: str, seq: int, data) -> None:
@@ -292,10 +297,11 @@ class Store:
             c.execute("UPDATE outputs SET data=? WHERE stage=? AND seq=?",
                       (json.dumps(data, ensure_ascii=False), stage, seq))
 
-    def rekey_output(self, stage: str, seq: int, key: str) -> None:
+    def rekey_output(self, stage: str, seq: int, key: str, made: dict) -> None:
         """Mark an output as current for inputs that changed without changing what it should be."""
         with self.tx() as c:
-            c.execute("UPDATE outputs SET key=? WHERE stage=? AND seq=?", (key, stage, seq))
+            c.execute("UPDATE outputs SET key=?, made=? WHERE stage=? AND seq=?",
+                      (key, json.dumps(made, ensure_ascii=False), stage, seq))
 
     def log_usage(self, stage: str, model: str, usage: dict, batch: bool) -> None:
         with self.tx() as c:

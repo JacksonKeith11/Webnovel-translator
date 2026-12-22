@@ -18,7 +18,7 @@ from .glossary import active_matcher, consistency_problems
 from .llm import BackendSetupError, ModelError, Request, UsageLimitError
 from .mend import mend
 from .runner import collect, run_direct, submit_batch
-from .stages import label, make_stage
+from .stages import describe, label, make_stage
 from .store import TERM_ACTIVE, Store, Term
 from .validate import check_translation, length_outliers
 
@@ -123,7 +123,12 @@ def cmd_chapters(args):
 def cmd_stage(args):
     cfg, store = _open(args)
     stage = make_stage(args.stage, cfg, store)
-    todo = stage.pending(store.chapters(select(store, args.range)), force=args.force)
+    chosen = store.chapters(select(store, args.range))
+    if args.force:
+        stage.whole = True
+    elif not args.dry_run and (n := stage.settle(chosen)):
+        print(f"{n} chapter(s) already follow the glossary as it is now")
+    todo = stage.pending(chosen, force=args.force)
     if not todo:
         print(f"nothing pending for {args.stage}")
         return
@@ -146,9 +151,11 @@ def cmd_stage(args):
         return
     wait_on_limit = cfg.wait_on_limit and not args.no_wait
     try:
+        if about := describe(cfg, store, backend):
+            print(f"the book, for the prompts: {about}")
         stats = run_direct(stage, todo, backend, args.concurrency or cfg.concurrency,
                            wait_on_limit=wait_on_limit)
-    except BackendSetupError as e:
+    except (BackendSetupError, ModelError) as e:
         sys.exit(f"stopped: {e}")
     except KeyboardInterrupt:
         sys.exit("\ninterrupted; finished chapters are saved, run the same command to continue")
@@ -166,13 +173,14 @@ def cmd_decide(args):
         return
     try:
         backend = _backend(cfg)
+        describe(cfg, store, backend)
         stats = decide(cfg, store, backend, limit=args.limit, min_freq=args.min_freq)
         looked = audit(cfg, store, backend)
     except UsageLimitError as e:
         sys.exit(f"usage limit reached ({e}); decisions so far are saved. "
                  "Run `lotmtl decide` again after the reset to continue.")
-    except BackendSetupError as e:
-        sys.exit(f"stopped: {e}")
+    except (BackendSetupError, ModelError) as e:
+        sys.exit(f"stopped: {e}; decisions so far are saved")
     print(f"{stats.decided} decided, {stats.rejected} rejected as not terms, "
           f"{stats.composed} full name(s) composed from their parts")
     for line in looked.renamed:

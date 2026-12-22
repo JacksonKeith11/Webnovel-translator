@@ -30,6 +30,81 @@ author wrote in Chinese characters by sound, often with a dot between given and 
 Chinese words with meaning. The source file lost some characters, marked □: a lone □ is most often 祂, \
 the pronoun for a god."""
 
+LOTM = ("诡秘之主", "詭秘之主")
+
+# The prompts are written for Lord of the Mysteries. For any other book, for_book swaps the brief
+# for that book's own and these lines for ones that hold anywhere.
+_ELSEWHERE = [
+    ("- pathways, Sequence names, potions, Beyonder abilities and characteristics, rituals",
+     "- ranks and realms of power, techniques, abilities, spells, potions and rituals"),
+    ("- codenames (for example tarot names used as codenames), artifacts, sealed artifacts, named items",
+     "- codenames, nicknames, weapons, artifacts and other named items"),
+    ("(organizations, Sequences, titles,", "(organizations, ranks, titles,"),
+    ("Klein's younger sister", "the hero's younger sister"),
+    ("across about 1,400 chapters", "in every chapter"),
+    ("the meaning and the tone: Victorian, occult, a little ominous.",
+     "the meaning and this book's tone. Where English readers of Chinese fiction already have a word for a "
+     "common idea of the genre (筑基 = Foundation Establishment), use it."),
+    (" Sequence names are nouns for a kind of person (占卜家 → Seer).", ""),
+    ("- Tarot names used as codenames take the standard English tarot card names (愚者 → The Fool, "
+     "倒吊人 → The Hanged Man).\n", ""),
+    ("观众 is the Sequence Spectator, but also just an audience; 途径 is a Beyonder pathway, but also",
+     "观众 can be somebody's title, Spectator, but also just an audience; 途径 can be a pathway of power, but also"),
+    ("Close third person, mostly at Klein's shoulder. The book mixes gaslit gothic mystery with dry, "
+     "self-mocking humor; keep both.", "Keep the author's point of view and tone, and whatever mix of moods the book has."),
+    ("Klein's inner voice is a modern person's: quick, colloquial, wry, sometimes in internet-era turns of "
+     "phrase. Dialogue among the world's people is period-flavored but plain and readable: contractions are "
+     "fine, modern slang is not. Nobles, clergy and scholars may be more formal.",
+     "Speech and thoughts fit who each person is and when and where the story is set. In a historical or invented "
+     "world, dialogue is plain and readable: contractions are fine, modern slang is not, except from someone who "
+     "comes from the modern world. Elders, officials and scholars may be more formal."),
+    ("references in Klein's head get", "references get"),
+    ("(plural, possessive, another tense: Beyonders, lost control)", "(plural, possessive, another tense)"),
+    ("- A dot between name parts", "- Forms of address between people (师姐, 前辈, 公子) each get one natural English "
+     "form, used the same way every time.\n- A dot between name parts"),
+    ("A lone □ is most often 祂, the pronoun for a god: write He, Him, His (She, Her for a goddess), capitalized; "
+     "□们 is They. Otherwise work out", "Work out"),
+    ("(three pounds, twelve soli, two thousand pounds)", "(three, twelve, two thousand)"),
+    ("addresses, Sequences and artifact numbers (347 pounds, June 28, 7:40, Sequence 9, 2-049)",
+     "addresses and numbered ranks (347, June 28, 7:40, Rank 9)"),
+    ("Captain Dunn", "Captain Zhou"),
+]
+
+
+def is_lotm(title: str) -> bool:
+    return any(t in title for t in LOTM)
+
+
+def for_book(system: str, title: str, about: str = "") -> str:
+    """A system prompt for the book with this Chinese title. `about` describes the book (ABOUT_SYSTEM)."""
+    if is_lotm(title):
+        return system
+    for lotm, elsewhere in _ELSEWHERE:
+        system = system.replace(lotm, elsewhere)
+    brief = (f"The book is {title}, a Chinese novel. " + (about.strip() + " " if about else "")
+             + "Characters the source file lost are marked □.")
+    return system.replace(BOOK_BRIEF, brief)
+
+
+# --------------------------------------------------------------------------- about
+
+ABOUT_SYSTEM = """\
+You are given the opening of a Chinese novel that is about to be translated into English. Describe the book for \
+the people who will translate it: one paragraph of at most 120 words, in English, in plain sentences.
+
+Cover: what kind of story it is and where and when it is set; who tells it or whose shoulder it stays at, \
+and in what tone; how the main character thinks and talks, and whether they come from the modern world; \
+whether people's names are Chinese (kept in pinyin) or foreign names written in Chinese by sound (to be \
+restored). Say only what the opening shows. Name a person only by the Chinese characters.
+"""
+
+ABOUT_SCHEMA = {
+    "type": "object",
+    "properties": {"about": {"type": "string"}},
+    "required": ["about"],
+    "additionalProperties": False,
+}
+
 # --------------------------------------------------------------------------- extract
 
 EXTRACT_SYSTEM = BOOK_BRIEF + """
@@ -314,6 +389,12 @@ bend a sentence to fit a term in.
 neighboring paragraph's English already says it; then output `[n] <omit>` again.
 - "meaning": a reviewer compared the paragraph with the Chinese. Check the point against the source \
 yourself; if the reviewer is wrong, output the paragraph as it is now.
+- "glossary": an entry was added or changed after the paragraph was translated. The entry is \
+decided: put its English where the Chinese has the term, make the grammar around it fit, and touch nothing \
+else. Leave the paragraph as it is only if it already follows the entry, or if the entry is marked as also \
+an ordinary word and that is what is meant here.
+- "stray": something that wasn't part of the paragraph stood under it in the reply. Output the paragraph whole.
+- LINES SEEN BEFORE and THE READER'S TASTE, when given, hold for what you rewrite, as they did for the chapter.
 """
 
 # --------------------------------------------------------------------------- polish
@@ -343,8 +424,9 @@ or split. If none needs a change, output only: none
 
 REVIEW_SYSTEM = BOOK_BRIEF + """
 
-You check a finished English translation of one chapter against the Chinese, paragraph by paragraph, for \
-mistakes of meaning. You get each numbered Chinese paragraph with its English under it.
+You check a finished English translation against the Chinese, paragraph by paragraph, for \
+mistakes of meaning. You get a stretch of one chapter, each numbered Chinese paragraph with its English \
+under it, and are told which paragraphs to check. The others are there for context.
 
 Report only what a reader of the Chinese would call wrong:
 - a sentence that says something the Chinese doesn't: a misread word or idiom, who did what to whom, a \
@@ -369,6 +451,23 @@ Do not report style, rhythm, word choice that keeps the meaning, idioms replaced
 equivalent, or □ (a character the source file lost). Most paragraphs of a good translation have nothing \
 to report.
 
-Output one line for each paragraph with a mistake: `[12] what is wrong, and what the Chinese says`. If \
-there are none, output only: none
+List each paragraph with a mistake once: its number, and what is wrong and what the Chinese says. If there are \
+none, the list is empty.
 """
+
+REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "mistakes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"paragraph": {"type": "integer"}, "problem": {"type": "string"}},
+                "required": ["paragraph", "problem"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["mistakes"],
+    "additionalProperties": False,
+}

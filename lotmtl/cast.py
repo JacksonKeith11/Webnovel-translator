@@ -18,7 +18,8 @@ _EMPTY = {"", "-", "—", "none", "n/a", "nothing"}
 def parse_recap(text: str) -> tuple[str, list[dict]]:
     """Split a recap reply into the recap and its people lines. A reply without the
     PEOPLE part, or with lines that don't parse, is still a good recap."""
-    recap, *rest = re.split(r"\n\W*PEOPLE\W*(?=\n|$)", re.sub(r"^\W*RECAP\W*\n", "", text.strip()), maxsplit=1)
+    said = re.split(r"(?m)^\W*RECAP\W*$", text)[-1]   # and nothing the model said before it
+    recap, *rest = re.split(r"\n\W*PEOPLE\W*(?=\n|$)", said.strip(), maxsplit=1)
     people = []
     for line in "".join(rest).splitlines():
         name, *parts = [p.strip() for p in line.strip().lstrip("-•* ").split("|")]

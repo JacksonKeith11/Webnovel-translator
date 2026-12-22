@@ -18,6 +18,7 @@ OMIT = "<omit>"
 SCENE_BREAK = "* * *"
 _BREAK = re.compile(r"^(?:[…]{3,}|\.{7,}|[*＊※◇◆☆★\-—=~～](?:\s*[*＊※◇◆☆★\-—=~～]){2,})$")
 _SILENCE = re.compile(r"^(?:…{1,2}|\.{3,6})$")
+_TAG = re.compile(r"</?[A-Za-z][\w-]*(?:\s[^<>]*)?>")
 _LINE = re.compile(r"^\s*\[(\d+)\]\s?(.*)$")
 
 
@@ -32,14 +33,17 @@ def number_paragraphs(paras: list[str]) -> str:
     return "\n".join(f"[{i}] {p}" for i, p in enumerate(paras))
 
 
-def parse_numbered(text: str) -> tuple[dict[int, str], list[int]]:
+def parse_numbered(text: str, stray: list[int] | None = None) -> tuple[dict[int, str], list[int]]:
     """Parse `[n] text` lines. Returns ({n: text}, duplicate numbers).
 
     A line without a number continues the paragraph above it (a model sometimes
-    breaks a long paragraph or a verse across lines)."""
+    breaks a long paragraph or a verse across lines), unless it stands apart from it or is a
+    tag: that is the model talking, and doesn't belong in the book. The numbers of paragraphs
+    with such lines under them are added to `stray`."""
     out: dict[int, str] = {}
     dups: list[int] = []
     cur: int | None = None
+    apart = False
     for line in text.splitlines():
         m = _LINE.match(line)
         if m:
@@ -47,7 +51,14 @@ def parse_numbered(text: str) -> tuple[dict[int, str], list[int]]:
             if cur in out:
                 dups.append(cur)
             out[cur] = m.group(2).strip()
-        elif cur is not None and line.strip():
+            apart = False
+        elif cur is not None and not line.strip():
+            apart = True
+        elif cur is not None and (apart or _TAG.match(line.strip())):
+            apart = True
+            if stray is not None and cur not in stray:
+                stray.append(cur)
+        elif cur is not None:
             out[cur] = (out[cur] + " " + line.strip()).strip()
     return out, dups
 
@@ -55,7 +66,7 @@ def parse_numbered(text: str) -> tuple[dict[int, str], list[int]]:
 @dataclass
 class Issue:
     para: int
-    kind: str      # missing | extra | duplicate | chinese | empty | omit | term | avoid | meaning
+    kind: str      # missing | extra | duplicate | chinese | empty | omit | term | avoid | meaning | markup | stray | glossary
     detail: str
     hard: bool     # hard issues must be fixed; soft ones are repaired once, then reported
 
@@ -81,19 +92,23 @@ class Check:
 
 
 # Bump when the checks change, so a caller can recompute saved warnings (stages.recheck_warnings).
-CHECK_VERSION = "check-3"
+CHECK_VERSION = "check-4"
 
 
 def check_translation(source: list[str], out: dict[int, str], matcher: Matcher,
-                      dups: list[int] | None = None) -> Check:
+                      dups: list[int] | None = None, stray: list[int] | None = None) -> Check:
     """Check a parsed translation against its source paragraphs (index 0 = title)."""
     c = Check()
     for n in dups or []:
         c.issues.append(Issue(n, "duplicate", "number used more than once", True))
+    for n in stray or []:
+        c.issues.append(Issue(n, "stray", "lines that aren't part of it followed the paragraph", False))
     for n in sorted(set(out) - set(range(len(source)))):
         c.issues.append(Issue(n, "extra", "no such paragraph in the source", True))
     for n, src in enumerate(source):
         en = out.get(n)
+        if not src.strip():
+            continue   # a chapter without a title
         if en is None:
             c.issues.append(Issue(n, "missing", "paragraph not in the output", True))
             continue
@@ -108,6 +123,8 @@ def check_translation(source: list[str], out: dict[int, str], matcher: Matcher,
         left = cjk_chars(en) + [ch for ch in en if ch == LOST]
         if left:
             c.issues.append(Issue(n, "chinese", f"untranslated: {''.join(left)[:20]}", True))
+        if "<" not in src and (tag := _TAG.search(en)):
+            c.issues.append(Issue(n, "markup", f"has {tag.group()[:30]} in it, which isn't part of the book", True))
         found = [t for _, t in matcher.scan(src)]
         for t in found:
             # "contextual" terms are a title in some places and an ordinary word in

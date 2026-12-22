@@ -8,13 +8,21 @@ import pytest
 from lotmtl import prompts
 from lotmtl.decide import audit, decide, snippets
 from lotmtl.export import write_epub
-from lotmtl.llm import FakeBackend, ModelError, UsageLimitError
-from lotmtl.runner import collect, run_direct, submit_batch
-from lotmtl.stages import make_stage
+from lotmtl.llm import FakeBackend, ModelError, UnreachableError, UsageLimitError
+from lotmtl.runner import UNREACHABLE_WAIT, collect, run_direct, submit_batch
+from lotmtl.stages import describe, label, make_stage, restore_story
 from lotmtl.store import Term
 
 # A tiny "translation dictionary" so the fake can translate the invented test text.
 WORDS = {"艾伦": "Allen", "格雷": "Gray", "灰港": "Ashport", "守灯会": "Lamplighters"}
+
+
+NO_MISTAKES = json.dumps({"mistakes": []})
+
+
+def mistakes(**found) -> str:
+    """A review's reply: mistakes(p3="wrong") says so of paragraph 3."""
+    return json.dumps({"mistakes": [{"paragraph": int(k[1:]), "problem": v} for k, v in found.items()]})
 
 
 def fake_translate(user: str, drop: set[int] = frozenset(), misname: bool = False) -> str:
@@ -278,7 +286,7 @@ def test_review_redoes_only_what_it_finds(cfg, store):
 
     def h(req):
         if req.system == prompts.REVIEW_SYSTEM:
-            return "[1] says it was dry; the Chinese says it rained all night\n[2] fine wording, wrong name"
+            return mistakes(p1="says it was dry; the Chinese says it rained all night", p2="fine wording, wrong name")
         if req.system == prompts.REPAIR_SYSTEM:
             return "[1] It rained all night.\n[2] Someone stood there."   # [2] loses its names
         return fake_translate(req.user)
@@ -289,7 +297,7 @@ def test_review_redoes_only_what_it_finds(cfg, store):
     assert data["paras"][1] == "It rained all night." and data["reviewed"] == 1
     assert data["paras"][2].endswith("with Allen, Gray, Ashport") and data["warnings"] == []
     # Nothing found: one extra request, nothing changed.
-    fake = FakeBackend(lambda r: "none" if r.system == prompts.REVIEW_SYSTEM else fake_translate(r.user))
+    fake = FakeBackend(lambda r: NO_MISTAKES if r.system == prompts.REVIEW_SYSTEM else fake_translate(r.user))
     run_direct(make_stage("translate", cfg, store), store.chapters([2]), fake, log=lambda *a: None)
     assert len(fake.requests) == 2 and store.output_data("translate", 2)["reviewed"] == 0
 
@@ -383,7 +391,7 @@ def test_polish_then_review(cfg, store):
         if req.system == prompts.REVIEW_SYSTEM:
             seen.append("review")
             assert "[1] 雨下了一整夜。\n    Rain fell the whole night through." in req.user
-            return "none"
+            return NO_MISTAKES
         return fake_translate(req.user)
     run_direct(make_stage("translate", cfg, store), store.chapters([1]), FakeBackend(h), log=lambda *a: None)
     data = store.output_data("translate", 1)
@@ -447,8 +455,8 @@ def test_character_sheet_only_looks_back(cfg, store):
 def test_polish_goes_section_by_section(cfg, store):
     cfg.polish = True
     stage = make_stage("translate", cfg, store)
-    assert stage.sections(3) == [(1, 3)] and stage.sections(0) == []
-    parts = stage.sections(92)
+    assert stage.sections(3, 25) == [(1, 3)] and stage.sections(0, 25) == []
+    parts = stage.sections(92, 25)
     assert parts[0][0] == 1 and parts[-1][1] == 92 and len(parts) == 4
     assert all(b + 1 == c for (_, b), (c, _) in zip(parts, parts[1:]))
     ch = store.chapter(1)
@@ -496,3 +504,240 @@ def test_a_line_that_comes_back_keeps_its_english(cfg, store):
     chapters[0].paras.insert(0, "雨夜。")
     store.replace_chapters(chapters)
     assert "LINES SEEN BEFORE" not in make_stage("translate", cfg, store).prepare(chapters[1]).request.user
+
+
+def translate(cfg, store, seqs, h, **kw):
+    fake = FakeBackend(h)
+    st = run_direct(make_stage("translate", cfg, store), store.chapters(seqs), fake, log=lambda *a: None, **kw)
+    return st, fake
+
+
+def test_a_late_name_costs_only_the_paragraphs_that_lack_it(cfg, store):
+    translate(cfg, store, None, handler)
+    before = store.output_data("translate", 1)["paras"]
+
+    # The English already says it: nothing is asked.
+    store.upsert_term(Term(zh="窗前", en="paragraph", status="decided"))
+    tr = make_stage("translate", cfg, store)
+    assert [c.seq for c in tr.pending(store.chapters())] == [1]
+    assert tr.settle(store.chapters()) == 1 and tr.pending(store.chapters()) == []
+
+    # It doesn't: one request, for that paragraph alone, and the rest of the chapter stays.
+    store.upsert_term(Term(zh="街灯", en="streetlamps", status="decided"))
+    tr = make_stage("translate", cfg, store)
+    assert tr.settle(store.chapters()) == 0
+
+    def h(req):
+        assert req.system == prompts.REPAIR_SYSTEM and "[2] glossary: 街灯 is 'streetlamps'" in req.user
+        assert "Output only paragraphs [2]." in req.user and "[1] 雨" not in req.user
+        return "[1] Not asked for.\n[2] In paragraph two Allen Gray saw the streetlamps of Ashport."
+    fake = FakeBackend(h)
+    run_direct(tr, tr.pending(store.chapters()), fake, log=lambda *a: None)
+    data = store.output_data("translate", 1)
+    assert len(fake.requests) == 1 and data["warnings"] == []
+    assert data["paras"] == before[:2] + ["In paragraph two Allen Gray saw the streetlamps of Ashport."] + before[3:]
+    assert make_stage("translate", cfg, store).pending(store.chapters()) == []
+
+
+def test_glossary_changes_that_call_for_a_look(cfg, store):
+    translate(cfg, store, None, handler)
+    tr = make_stage("translate", cfg, store)
+    ch = store.chapter(1)
+    made = json.loads(store.output("translate", 1)["made"])
+
+    def issues(*terms):
+        for t in terms:
+            store.upsert_term(t)
+        stage = make_stage("translate", cfg, store)
+        return [str(i) for i in stage.behind(ch, made, store.output_data("translate", 1))]
+    assert issues() == []
+    assert issues(Term(zh="灰港", en="Ashport", status="confirmed", note="a harbour town")) == \
+        ["[2] glossary: the note for 灰港 (Ashport) is now: a harbour town"]
+    assert "now 'Greyport', not 'Ashport'" in issues(Term(zh="灰港", en="Greyport", status="confirmed"))[0]
+    assert "no longer a fixed term" in issues(Term(zh="灰港", en=None, status="rejected"))[0]
+    assert "only as the name" in issues(
+        Term(zh="灰港", en="Ashport", status="confirmed", category="contextual", note="the harbour city"))[0]
+    # A name with capitals isn't there because the ordinary word is.
+    issues(Term(zh="灰港", en="Ashport", status="confirmed", note="the harbour city"))
+    assert issues(Term(zh="雨下", en="Paragraph", status="decided")) == \
+        ["[1] glossary: 雨下 is 'Paragraph' in the glossary now"]
+    assert tr.behind(ch, made, {"paras": ["one"]}) is None
+
+
+def test_a_changed_model_still_does_the_whole_chapter_again(cfg, store):
+    translate(cfg, store, [1], handler)
+    cfg.models["translate"] = "claude-other"
+    store.upsert_term(Term(zh="窗前", en="paragraph", status="decided"))
+    tr = make_stage("translate", cfg, store)
+    assert tr.settle(store.chapters()) == 0
+    assert tr.start(store.chapter(1)).request.system == prompts.TRANSLATE_SYSTEM
+
+
+def test_chapters_from_before_the_record_was_kept(cfg, store):
+    translate(cfg, store, [1, 2], handler)
+    with store.tx() as c:
+        c.execute("UPDATE outputs SET made='', created_at='2020-01-01 00:00:00'")
+        c.execute("UPDATE terms SET updated_at='2019-01-01 00:00:00'")
+    store.upsert_term(Term(zh="窗前", en="paragraph", status="decided"))   # found since
+    tr = make_stage("translate", cfg, store)
+    assert tr.settle(store.chapters()) == 1 and tr.pending(store.chapters([1, 2])) == []
+    assert all(json.loads(r["made"])["terms"] for r in store.outputs("translate").values())
+    # One that nothing newer explains (another version's prompt, say) is done again whole.
+    with store.tx() as c:
+        c.execute("UPDATE outputs SET made='', key='old' WHERE seq=2")
+    tr = make_stage("translate", cfg, store)
+    assert tr.settle(store.chapters()) == 0
+    assert tr.start(store.chapter(2)).request.system == prompts.TRANSLATE_SYSTEM
+
+
+def test_recaps_are_redone_only_when_a_name_in_them_changed(cfg, store):
+    run_direct(make_stage("summarize", cfg, store), store.chapters([1]), FakeBackend(handler), log=lambda *a: None)
+
+    def settled(**kw):
+        store.upsert_term(Term(status="decided", **kw))
+        return make_stage("summarize", cfg, store).settle(store.chapters([1])) == 1
+    assert settled(zh="街灯", en="streetlamps")                             # not somebody
+    assert not settled(zh="窗前", en="Mr. Window", category="person")       # nobody the recap mentions
+    assert settled(zh="窗前", en="Allen", category="person")
+    assert not settled(zh="灰港", en="Greyport")                            # the recap says Ashport
+
+
+def test_an_outage_is_waited_out(cfg, store):
+    state = {"down": True}
+    slept = []
+
+    def h(req):
+        if state["down"]:
+            raise UnreachableError("ECONNREFUSED")
+        return handler(req)
+
+    def sleep(s):
+        slept.append(s)
+        state["down"] = len(slept) < 2
+    st, _ = translate(cfg, store, [1, 2], h, sleep=sleep, now=lambda: 1000.0)
+    assert st.done == 2 and st.failed == [] and slept == [UNREACHABLE_WAIT + 60] * 2
+    state["down"] = True
+    st, _ = translate(cfg, store, [4], h, wait_on_limit=False)
+    assert isinstance(st.later, UnreachableError) and st.later_seq == 4 and st.failed == []
+
+
+def test_a_reply_that_is_not_json_costs_one_chapter(cfg, store):
+    fake = FakeBackend(lambda r: "I can't do that" if "敲门声" in r.user else handler(r))
+    st = run_direct(make_stage("extract", cfg, store), store.chapters(), fake, log=lambda *a: None)
+    assert st.done == 4 and len(st.failed) == 1 and "Chapter 2" in st.failed[0]
+    # A decision is asked for once more, and what came back is kept.
+    replies = iter(["oops", None])
+    store.upsert_term(Term(zh="街灯", en=None, status="candidate", freq=3))
+    fake = FakeBackend(lambda r: next(replies) or handler(r))
+    assert decide(cfg, store, fake, log=lambda *a: None).decided == 1 and len(fake.requests) == 2
+
+
+def test_talk_under_a_paragraph_stays_out_of_the_book(cfg, store):
+    def h(req):
+        if req.system == prompts.REPAIR_SYSTEM:
+            assert "[3] stray" in req.user
+            return "[3] Fixed, with Lamplighters.\n\nThat should do it."
+        return fake_translate(req.user) + "\n\nI hope this helps!\n</chapter>"
+    translate(cfg, store, [1], h)
+    data = store.output_data("translate", 1)
+    assert data["paras"][3] == "Fixed, with Lamplighters." and data["warnings"] == []
+
+
+def test_an_unreadable_check_is_not_a_clean_one(cfg, store):
+    cfg.polish = cfg.review = True
+    ch = store.chapter(1)
+    ch.paras = [f"雨下了{'很' * n}久。" for n in range(1, 71)]
+    store.replace_chapters([ch])
+    asked = []
+
+    def h(req):
+        if req.system == prompts.POLISH_SYSTEM:
+            return "[1] It rained and rained.\n[60] It rained on and on."
+        if req.system == prompts.REVIEW_SYSTEM:
+            asked.append(req)
+            assert req.schema == prompts.REVIEW_SCHEMA
+            if "Check only paragraphs [0] to [35]" in req.user:
+                return "Looks good to me."
+            return mistakes(p2="out of its section", p40="it says snow")
+        if req.system == prompts.REPAIR_SYSTEM:
+            return "[40] It rained for ages."
+        return fake_translate(req.user)
+    translate(cfg, store, [1], h)
+    data = store.output_data("translate", 1)
+    assert len(asked) == 3 and "[41] " in asked[0].user and "[42] " not in asked[0].user
+    assert data["paras"][1] == "English for paragraph 1"        # its polish was never checked
+    assert data["paras"][60] == "It rained on and on." and data["paras"][40] == "It rained for ages."
+    assert data["paras"][2] == "English for paragraph 2"
+    assert len(data["warnings"]) == 1 and "[1] to [35] wasn't checked" in data["warnings"][0]
+
+
+def test_repairs_know_the_style_and_the_repeated_lines(cfg, store):
+    line = "照看海港的无名之灯啊，请为迷路的人留下最后一点光。"
+    chs = store.chapters([1, 2])
+    for c in chs:
+        c.paras = ["雨下了一整夜。", line]
+    store.replace_chapters(chs)
+    asked = []
+
+    def h(req):
+        if req.system == prompts.REPAIR_SYSTEM:
+            asked.append(req.user)
+            return fake_repair(req.user)
+        return "[0] Title\n[1] Rain\n[2] Nameless lamp" if "Chapter 1\n" in req.user.split("STORY")[0] else "[0] T\n[1] Rain"
+    translate(cfg, store, [1, 2], h)
+    assert len(asked) == 1 and "LINES SEEN BEFORE" in asked[0] and "Nameless lamp" in asked[0]
+    assert make_stage("translate", cfg, store).prepare(chs[0]).ctx["style"] in asked[0]
+
+
+def test_story_taken_for_a_postscript_comes_back(cfg, store):
+    chs = store.chapters(kinds=("chapter", "extra", "note"))
+    story = [f"第{n}盏灯亮了。" for n in range(1, 20)]
+    chs[0].paras, chs[0].stripped = chs[0].paras[:1], ["PS：求月票~"] + story
+    chs[1].stripped = ["PS：谢谢大家。", "明天见。"]
+    chs[3].stripped = ["ps：求保底月票"] + chs[3].paras * 15      # a second copy of the chapter
+    store.replace_chapters(chs)
+    translate(cfg, store, None, handler)
+    keys = {s: r["key"] for s, r in store.outputs("translate").items()}
+    assert [c.seq for c in restore_story(cfg, store)] == [chs[0].seq]
+    back = store.chapter(chs[0].seq)
+    assert back.paras[1:] == story and back.stripped == ["PS：求月票~"]
+    tr = make_stage("translate", cfg, store)
+    assert [c.seq for c in tr.pending(store.chapters())] == [chs[0].seq]
+    assert {s: r["key"] for s, r in store.outputs("translate").items()} == keys
+    assert restore_story(cfg, store) == []
+
+
+def test_another_book_is_not_described_as_this_one(cfg, store):
+    asked = []
+
+    def h(req):
+        asked.append(req)
+        return json.dumps({"about": "A quiet mystery\nin a harbour town."})
+    assert describe(cfg, store, FakeBackend(h)) == "" and not asked
+    assert make_stage("translate", cfg, store).prepare(store.chapter(1)).request.system == prompts.TRANSLATE_SYSTEM
+    cfg.title_zh = "测试书"
+    for _ in range(2):
+        assert describe(cfg, store, FakeBackend(h)) == "A quiet mystery in a harbour town."
+    assert len(asked) == 1 and "雨下了一整夜" in asked[0].user
+    for name in ("TRANSLATE", "REPAIR", "REVIEW", "POLISH", "EXTRACT", "DECIDE", "SUMMARIZE", "CONTEXTUAL"):
+        text = prompts.for_book(getattr(prompts, name + "_SYSTEM"), cfg.title_zh, "A quiet mystery.")
+        assert "The book is 测试书, a Chinese novel. A quiet mystery." in text
+        assert not re.search("Lord of the Mysteries|Beyonder|tarot|Sequence|Victorian|Moriarty|Dunn", text, re.I)
+
+
+def test_every_line_swapped_for_other_books_is_still_in_the_prompts():
+    texts = [v for k, v in vars(prompts).items() if k.endswith("_SYSTEM")]
+    assert all(any(ours in t for t in texts) for ours, _ in prompts._ELSEWHERE)
+
+
+def test_a_prologue_goes_by_its_own_name(cfg, store, tmp_path):
+    ch = store.chapter(1)
+    ch.kind, ch.gnum, ch.number, ch.title = "extra", None, None, "楔子"
+    store.replace_chapters([ch] + store.chapters([2]))
+    assert label(ch) == "楔子"
+    translate(cfg, store, None, lambda r: fake_translate(r.user).replace("[0] English for paragraph 0", "[0] Prologue"))
+    path = str(tmp_path / "out.epub")
+    write_epub(store, path, None, title="Test", author="A")
+    with zipfile.ZipFile(path) as z:
+        nav = z.read("OEBPS/nav.xhtml").decode()
+    assert "Prologue" in nav and "Side Story" not in nav

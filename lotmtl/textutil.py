@@ -43,14 +43,16 @@ def normalize_space(text: str) -> str:
     return re.sub(r"[\s\u3000]+", " ", text).strip()
 
 
-_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+_CN_DIGITS = {"零": 0, "〇": 0, "○": 0, "一": 1, "二": 2, "两": 2, "兩": 2, "三": 3, "四": 4,
               "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
-_CN_UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10000}
+_CN_UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10000, "萬": 10000}
 
 
 def cn_to_int(s: str) -> int | None:
     """Parse a chapter number written in Arabic, full-width or Chinese numerals."""
     s = s.strip().translate(str.maketrans("０１２３４５６７８９", "0123456789"))
+    if len(s) > 1 and all(ch in _CN_DIGITS or ch.isdigit() for ch in s):   # 一〇五, digit by digit
+        s = "".join(str(_CN_DIGITS.get(ch, ch)) for ch in s)
     if s.isdigit():
         return int(s)
     total, section, digit = 0, 0, 0

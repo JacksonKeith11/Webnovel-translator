@@ -14,7 +14,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 
 from .epub_in import Chapter
-from .llm import Backend, BackendSetupError, ModelError, UsageLimitError
+from .llm import Backend, BackendSetupError, ModelError, RetryLater, UsageLimitError
 from .stages import Stage, label, make_stage
 from .store import Store
 
@@ -27,10 +27,12 @@ class RunStats:
     stale: int = 0
     waits: int = 0           # times the run slept through a usage limit
     stopped: str = ""        # why the run stopped early, if it did
-    reset_at: float | None = None  # when the usage limit that stopped it resets, if known
+    later: RetryLater | None = None  # the usage limit or lost connection that stopped it, if one did
+    later_seq: int | None = None     # the chapter that met it
 
 
 DEFAULT_LIMIT_WAIT = 30 * 60  # when a limit message doesn't say when it resets
+UNREACHABLE_WAIT = 5 * 60     # between tries when Claude can't be reached
 
 
 def _record(stage: Stage, job, out, batch_first: bool) -> None:
@@ -60,7 +62,7 @@ def run_direct(stage: Stage, chapters: list[Chapter], backend: Backend,
     jobs: dict = {}   # prepared as each chapter starts, so it sees the chapters just finished
     queue = deque(chs)
     inflight: dict = {}
-    limit: UsageLimitError | None = None
+    limit: RetryLater | None = None
 
     def work(job):
         reply = backend.complete(job.request)
@@ -76,7 +78,7 @@ def run_direct(stage: Stage, chapters: list[Chapter], backend: Backend,
                     break
                 while queue and not limit and not stats.stopped and len(inflight) < max(1, concurrency):
                     seq = queue.popleft()
-                    jobs[seq] = stage.prepare(chs[seq])
+                    jobs[seq] = stage.start(chs[seq])
                     inflight[pool.submit(work, jobs[seq])] = seq
                 if inflight:
                     done, _ = wait(inflight, return_when=FIRST_COMPLETED)
@@ -85,8 +87,9 @@ def run_direct(stage: Stage, chapters: list[Chapter], backend: Backend,
                         ch = chs[seq]
                         try:
                             out = f.result()
-                        except UsageLimitError as e:
+                        except RetryLater as e:
                             queue.appendleft(seq)
+                            stats.later_seq = seq
                             if limit is None or (e.reset_at or 0) > (limit.reset_at or 0):
                                 limit = e
                             continue
@@ -97,21 +100,27 @@ def run_direct(stage: Stage, chapters: list[Chapter], backend: Backend,
                             stats.failed.append(f"{label(ch)}: {e}")
                             log(f"  FAILED {label(ch)}: {e}")
                             continue
+                        except (ValueError, LookupError, TypeError, AttributeError) as e:
+                            # A reply in a shape nothing foresaw costs its chapter, not the run.
+                            stats.failed.append(f"{label(ch)}: the reply couldn't be read ({type(e).__name__}: {e})")
+                            log(f"  FAILED {stats.failed[-1]}")
+                            continue
                         _record(stage, jobs[seq], out, batch_first=False)
                         stats.done += 1
                         stats.warnings += len(out.warnings)
                         note = f" ({len(out.warnings)} warning(s))" if out.warnings else ""
                         log(f"  {stage.name} {label(ch)} done{note}")
                 if limit and not inflight:
+                    met = "usage limit reached" if isinstance(limit, UsageLimitError) else "Claude can't be reached"
                     if not wait_on_limit:
-                        stats.stopped = (f"usage limit reached; {len(queue)} chapter(s) left "
-                                         f"pending ({limit})")
-                        stats.reset_at = limit.reset_at
+                        stats.stopped = f"{met}; {len(queue)} chapter(s) left pending ({limit})"
+                        stats.later = limit
                         log(f"  {stats.stopped}")
                         break
-                    until = limit.reset_at or now() + DEFAULT_LIMIT_WAIT
+                    until = limit.reset_at or now() + (DEFAULT_LIMIT_WAIT if isinstance(limit, UsageLimitError)
+                                                       else UNREACHABLE_WAIT)
                     pause = max(60.0, until - now() + 60)
-                    log(f"  usage limit reached; waiting {pause / 60:.0f} min "
+                    log(f"  {met}; waiting {pause / 60:.0f} min "
                         f"(until about {time.strftime('%H:%M', time.localtime(now() + pause))}), "
                         f"{len(queue)} chapter(s) to go")
                     sleep(pause)

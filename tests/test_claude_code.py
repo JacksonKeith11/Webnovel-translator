@@ -8,8 +8,8 @@ import textwrap
 
 import pytest
 
-from lotmtl.llm import (BackendSetupError, ClaudeCodeBackend, FakeBackend, ModelError, Request,
-                        UsageLimitError, parse_reset)
+from lotmtl.llm import (BackendSetupError, ClaudeCodeBackend, FakeBackend, ModelError, Reply, Request,
+                        UnreachableError, UsageLimitError, parse_reset)
 from lotmtl.runner import run_direct
 from lotmtl.stages import make_stage
 
@@ -150,7 +150,7 @@ def test_limit_without_waiting_leaves_rest_pending(cfg, store):
     stats = run_direct(tr, store.chapters(), FakeBackend(h), log=lambda *a: None,
                        wait_on_limit=False)
     assert stats.done == 2 and not stats.failed and "usage limit" in stats.stopped
-    assert stats.reset_at == 2000.0
+    assert stats.later.reset_at == 2000.0
     assert len(tr.pending(store.chapters())) == 3        # same command picks these up later
 
 
@@ -189,3 +189,28 @@ def test_cli_refuses_batch_on_plan(tmp_path, monkeypatch, epub):
         cli.main(["translate", "--range", "1", "--batch"])
     with pytest.raises(SystemExit, match="Message Batches need the API backend"):
         cli.main(["batch", "status"])
+
+
+@pytest.mark.parametrize("d,answered", [
+    ({"result": "API Error: Connection refused (ECONNREFUSED)", "api_error_status": None}, False),
+    ({"result": "API Error: Unable to connect to API (ENOTFOUND)"}, False),
+    ({"result": "API Error: 529 overloaded_error", "api_error_status": 529}, True),
+    ({"result": "API Error: 500 Internal server error"}, True)])
+def test_no_connection_is_not_the_chapters_fault(d, answered):
+    with pytest.raises(UnreachableError) as ei:
+        ClaudeCodeBackend.parse(json.dumps({"is_error": True, **d}), "", 1, "m")
+    assert ei.value.answered is answered
+
+
+def test_a_bad_request_is_still_a_failure():
+    with pytest.raises(ModelError) as ei:
+        ClaudeCodeBackend.parse(json.dumps({"is_error": True, "result": "API Error: 400 prompt is too long",
+                                            "api_error_status": 400}), "", 1, "m")
+    assert not isinstance(ei.value, UnreachableError)
+
+
+def test_json_reply():
+    assert Reply('{"n": 1}', "m").json() == {"n": 1}
+    for text in ("not json", "[1]", ""):
+        with pytest.raises(ModelError):
+            Reply(text, "m").json()

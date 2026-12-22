@@ -28,13 +28,25 @@ class ModelError(RuntimeError):
     """A request that came back unusable (refusal, truncation, empty)."""
 
 
-class UsageLimitError(ModelError):
-    """The plan's usage limit was reached. `reset_at` is a Unix time if known.
-    The request itself was fine: retry it after the reset."""
+class RetryLater(ModelError):
+    """The request itself was fine, but can't be served now. `reset_at` is the Unix time to try
+    again, if known. Never a failure of the chapter it was for."""
 
     def __init__(self, message: str, reset_at: float | None = None):
         super().__init__(message)
         self.reset_at = reset_at
+
+
+class UsageLimitError(RetryLater):
+    """The plan's usage limit was reached; `reset_at` is when it resets."""
+
+
+class UnreachableError(RetryLater):
+    """Claude couldn't be reached: no connection, or (`answered`) a fault at its end."""
+
+    def __init__(self, message: str, reset_at: float | None = None, answered: bool = False):
+        super().__init__(message, reset_at)
+        self.answered = answered
 
 
 class BackendSetupError(ModelError):
@@ -77,8 +89,14 @@ class Reply:
     model: str
     usage: dict = field(default_factory=dict)  # input, output, cache_read, cache_write
 
-    def json(self):
-        return json.loads(self.text)
+    def json(self) -> dict:
+        try:
+            data = json.loads(self.text)
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise ModelError(f"the reply wasn't in the form asked for: {self.text.strip()[:80]!r}")
+        return data
 
 
 def _usage(u) -> dict:
@@ -128,6 +146,14 @@ class ClaudeBackend:
         self.refusal_fallback = refusal_fallback
 
     def complete(self, req: Request) -> Reply:
+        try:
+            return self._complete(req)
+        except self.anthropic.APIConnectionError as e:
+            raise UnreachableError(f"Claude couldn't be reached: {e}") from None
+        except self.anthropic.InternalServerError as e:
+            raise UnreachableError(f"Claude had a fault: {e}", answered=True) from None
+
+    def _complete(self, req: Request) -> Reply:
         params = req.params()
         if self.refusal_fallback and req.model in _FALLBACK_MODELS:
             with self.client.beta.messages.stream(
@@ -178,6 +204,10 @@ _RESET_EPOCH = re.compile(r"\|(\d{10})\b")
 _RESET_CLOCK = re.compile(r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)", re.I)
 _LIMIT_TEXT = re.compile(r"usage limit|rate limit|limit reached|hit your limit|out of (?:extra )?usage", re.I)
 _AUTH_TEXT = re.compile(r"/login|not logged in|log ?in again|authenticat|invalid api key|oauth", re.I)
+
+_DOWN_TEXT = re.compile(r"ECONN[A-Z]+|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|fetch failed|socket hang up"
+                        r"|connection (?:error|refused|reset|closed|timed out)|unable to connect|request timed out"
+                        r"|overloaded|API Error: 5\d\d", re.I)
 
 
 def parse_reset(text: str, now: float | None = None) -> float | None:
@@ -252,6 +282,8 @@ class ClaudeCodeBackend:
                 raise UsageLimitError(tail, parse_reset(tail)) from None
             if _AUTH_TEXT.search(tail):
                 raise BackendSetupError(f"Claude Code isn't signed in: {tail}") from None
+            if _DOWN_TEXT.search(tail):
+                raise UnreachableError(tail) from None
             raise ModelError(f"claude -p exited {returncode} without a JSON result: {tail}") from None
         text = d.get("result") or ""
         status = d.get("api_error_status")
@@ -262,6 +294,9 @@ class ClaudeCodeBackend:
                 raise BackendSetupError(f"Claude Code isn't signed in or allowed: {text}")
             if status == 404:
                 raise BackendSetupError(text or f"unknown model {model}")
+            if (status or 0) >= 500 or (not status and _DOWN_TEXT.search(text)):
+                raise UnreachableError(text or f"error {status}",
+                                       answered=bool(status) or bool(re.search(r"API Error: 5\d\d|overloaded", text, re.I)))
             raise ModelError(text or f"claude -p error ({d.get('subtype')})")
         if d.get("stop_reason") == "refusal":
             raise ModelError("model declined the request")

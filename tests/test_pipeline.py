@@ -442,3 +442,57 @@ def test_character_sheet_only_looks_back(cfg, store):
     assert "the caller lied" not in tr.prepare(chapters[1]).request.user
     assert sheet(chapters[2]) == ("- Allen Gray. speaks: dry, clipped. has learned: the lamp is a trap (Chapter 1); "
                                   "the caller lied (Chapter 2)")
+
+
+def test_polish_goes_section_by_section(cfg, store):
+    cfg.polish = True
+    stage = make_stage("translate", cfg, store)
+    assert stage.sections(3) == [(1, 3)] and stage.sections(0) == []
+    parts = stage.sections(92)
+    assert parts[0][0] == 1 and parts[-1][1] == 92 and len(parts) == 4
+    assert all(b + 1 == c for (_, b), (c, _) in zip(parts, parts[1:]))
+    ch = store.chapter(1)
+    ch.paras = [f"雨下了{'很' * n}久。" for n in range(1, 51)]
+    store.replace_chapters([ch])
+    asked = []
+
+    def h(req):
+        if req.system != prompts.POLISH_SYSTEM:
+            return fake_translate(req.user)
+        asked.append(req.user)
+        if len(asked) == 2:
+            raise ModelError("declined")
+        return "[1] It rained and rained.\n[30] Outside its section, so not taken."
+    run_direct(stage, store.chapters([1]), FakeBackend(h), log=lambda *a: None)
+    data = store.output_data("translate", 1)
+    assert len(asked) == 2 and "[31] " in asked[0] and "[32] " not in asked[0]
+    assert "[19] " not in asked[1] and "[20] " in asked[1] and "Edit only paragraphs [26] to [50]" in asked[1]
+    assert data["paras"][1] == "It rained and rained." and data["paras"][30] == "English for paragraph 30"
+    assert data["polished"] == 1 and data["warnings"] == ["the English of [26] to [50] wasn't polished: declined"]
+
+
+def test_a_line_that_comes_back_keeps_its_english(cfg, store):
+    prayer = "照看海港的无名之灯啊，请为迷路的人留下最后一点光。"
+    chapters = [store.chapter(1), store.chapter(2)]
+    chapters[0].paras = ["老人低声念道：", f"“{prayer}”"]
+    chapters[1].paras = ["艾伦想起了那句话。", f"“{prayer.replace('，', '!')}”", "雨停了。"]
+    store.replace_chapters(chapters)
+    cfg.polish = True
+
+    def h(req):
+        if req.system == prompts.POLISH_SYSTEM:
+            return "[2] A reworded prayer."
+        return fake_translate(req.user)
+    tr = make_stage("translate", cfg, store)
+    assert "LINES SEEN BEFORE" not in tr.prepare(chapters[0]).request.user
+    assert "LINES SEEN BEFORE" not in tr.prepare(chapters[1]).request.user   # not translated yet
+    key = tr.key(chapters[1])
+    run_direct(tr, chapters, FakeBackend(h), log=lambda *a: None)
+    assert store.output_data("translate", 1)["paras"][2] == "A reworded prayer."   # its first time
+    assert store.output_data("translate", 2)["paras"][2] == "English for paragraph 2"
+    assert "\n  Chapter 1: A reworded prayer." in tr.prepare(chapters[1]).request.user
+    assert tr.key(chapters[1]) == key
+    # An earlier chapter translated from a source that has changed since doesn't line up.
+    chapters[0].paras.insert(0, "雨夜。")
+    store.replace_chapters(chapters)
+    assert "LINES SEEN BEFORE" not in make_stage("translate", cfg, store).prepare(chapters[1]).request.user

@@ -8,6 +8,7 @@ import os
 import sys
 
 from . import config as config_mod
+from .clean import clean
 from .config import Config
 from .decide import audit, decide
 from .epub_in import classify, numbering_problems, read_epub
@@ -88,6 +89,7 @@ def cmd_ingest(args):
     if store.chapters(kinds=("chapter", "extra", "note")) and not args.replace:
         sys.exit("the store already has chapters; pass --replace to load this EPUB over them")
     fixed = mend(chapters)
+    debris = clean(chapters)
     store.replace_chapters(chapters)
     kinds = {k: sum(1 for c in chapters if c.kind == k) for k in ("chapter", "extra", "note")}
     chars = sum(len(c.text) for c in chapters if c.kind != "note")
@@ -95,6 +97,9 @@ def cmd_ingest(args):
           f"(skipped); {chars:,} characters to translate")
     print(f"{sum(len(c.stripped) for c in chapters)} author postscript paragraph(s) removed "
           f"from {sum(1 for c in chapters if c.stripped)} chapter(s)")
+    if debris:
+        print(f"adverts and other reader-site debris: {len(debris.dropped)} paragraph(s) taken out, "
+              f"{len(debris.trimmed)} trimmed")
     if fixed.lost or fixed.garbled:
         print(f"the file is damaged: {fixed.lost} lost character(s) marked □, and "
               f"{len(fixed.garbled)} garbled paragraph(s) partly recovered; a cleaner EPUB would "

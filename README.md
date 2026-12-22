@@ -26,6 +26,8 @@ machine translation breaks.
 | An ordinary word is forced into a title ("a Spectator in a cinema") | Such terms are marked **`contextual`** when they're decided. The translator is told the rendering is only for the name or title, and the check doesn't demand it. |
 | Two different things get the same English | `decide` ends with an **audit**: terms that share a rendering go back to the model once (the most used one keeps it), full names follow their parts, and terms caught with a full stop are trimmed. |
 | The scraped file has holes: 祂 became `?`, and whole lines are garbled | The reader **mends the source** (`mend.py`): a lost character is marked □, which the prompts explain, and a line whose bytes slipped by one is put back in step. |
+| The scrape is full of adverts: "remember this site's address", a site's name inside a sentence, leftover HTML | `clean.py` **takes out reader-site debris** by rule, and keeps the sentence an advert was stuck to. |
+| A prayer or a letter comes back 300 chapters later in different words | A long sentence the book **repeats word for word** (`echoes.py`) goes to the translator with the English the earlier chapter gave it, and the polish leaves it alone. |
 | Spelling, numbers and titles drift between chapters | A **fixed style sheet** in the prompt, and the **end of the previous chapter's English** with each chapter. Scene breaks are set by the program, not the model. |
 | Paragraphs get skipped, merged or cut off, and nobody notices | Paragraphs go in **numbered** and must come back one for one. Missing, extra or duplicate paragraphs are exact checks, not length guesses. A side-by-side bilingual edition comes free. |
 | A model leaves Chinese in, or misses a glossary term | Every reply is **checked**: Chinese left over, empty paragraphs, required renderings missing (in any grammatical form: "Beyonders" and "pence" count for Beyonder and penny, and an entry can list other accepted forms), retired renderings used. **Only the broken paragraphs** are re-translated, with the English around them for continuity. A reply with a paragraph number past the end, which usually means one paragraph was split and the rest shifted, gets one full retry instead, since no single-paragraph fix can realign it. A chapter that can't be fixed is never saved half-done. |
@@ -38,10 +40,12 @@ machine translation breaks.
 
 After the checks and repairs, each chapter gets two more looks, both on by default. The **polish**
 (`polish` in `[run]`) is a line edit that sees the Chinese beside the English, so it can fix what
-still sounds translated without drifting; edits that fail the checks are dropped. The **meaning
+still sounds translated without drifting; edits that fail the checks are dropped. It works on about 25
+paragraphs at a time, because an editor given the whole chapter changes far less. The **meaning
 review** (`review`) then compares the result with the Chinese for the sentence that is fluent,
-complete and wrong, and only the paragraphs found wrong are redone. If the review can't run, the
-polish is dropped too, since nobody has checked it. Together they add up to three requests a
+complete and wrong (a misread idiom, the wrong he or she, a memory told as if it were happening), and
+only the paragraphs found wrong are redone. If the review can't run, the
+polish is dropped too, since nobody has checked it. Together they add up to about seven requests a
 chapter; turn either off in `project.toml` to save usage.
 
 ## Setup
@@ -180,8 +184,10 @@ automatic check doesn't demand the rendering. The model sets it when it decides 
 lotmtl/
   epub_in.py    read the EPUB; classify chapters, notes, side stories; strip author postscripts
   mend.py       repair a damaged source: lost characters, garbled lines
+  clean.py      take out adverts, leftover HTML and vote requests
   store.py      SQLite: chapters, glossary, stage outputs with their keys, batches, usage
   glossary.py   leftmost-longest matcher, word boundaries, prompt blocks, consistency checks
+  echoes.py     long sentences that come back in a later chapter
   cast.py       the character sheet, from the recaps' notes on people
   prompts.py    the system prompts (static per stage, so they cache)
   stages.py     extract / summarize / translate: prepare → finish (check, repair, polish, review) → save

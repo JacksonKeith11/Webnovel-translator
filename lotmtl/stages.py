@@ -19,7 +19,9 @@ from typing import Any
 
 from . import prompts
 from .cast import cast_sheet, parse_recap
+from .clean import Cleaned, clean
 from .config import Config
+from .echoes import lines
 from .epub_in import Chapter
 from .glossary import (Matcher, active_matcher, clean_zh, enforced, glossary_block,
                        glossary_fingerprint)
@@ -228,10 +230,12 @@ class TranslateStage(Stage):
     chapters, the character sheet made from them and the end of the last one: they
     help, but a reworded recap is no reason to redo a chapter. The polish and the
     meaning review aren't in it either, so switching one on or off applies to
-    chapters translated from then on.
+    chapters translated from then on. Nor are the lines an earlier chapter already has.
     """
 
     name = role = "translate"
+    SECTION = 25   # paragraphs polished at a time: given a whole chapter, an editor changes far less
+    AROUND = 6     # paragraphs shown on each side of them
 
     def source(self, ch: Chapter) -> list[str]:
         return [ch.title] + ch.paras
@@ -282,23 +286,45 @@ class TranslateStage(Stage):
                 return "\n".join(tail)
         return "(not available)"
 
+    def echoes(self, ch: Chapter) -> tuple[str, set[int]]:
+        """The sentences an earlier translated chapter has word for word, with its English, and
+        the numbers of this chapter's paragraphs that hold them."""
+        shown: dict[str, str] = {}
+        where: set[int] = set()
+        for n, p in enumerate(ch.paras, 1):
+            for key, sentence in lines(p):
+                for seq, m in self.store.repeats.get(key, []):
+                    data = self.store.output_data("translate", seq) if seq < ch.seq else None
+                    if not data:
+                        continue
+                    prev = self.store.chapter(seq)
+                    if len(data["paras"]) != len(prev.paras) + 1 or data["paras"][m] == OMIT:
+                        continue   # translated from an older copy of the source, so it doesn't line up
+                    shown.setdefault(key, f"- {sentence}\n  {label(prev)}: {data['paras'][m]}")
+                    where.add(n)
+                    break
+        return "\n".join(shown.values()), where
+
     def prepare(self, ch: Chapter) -> Job:
         src = self.source(ch)
         hits = self.matcher.hits("\n".join(src))
         recaps, missing = self.recaps(ch)
+        echoes, echoed = self.echoes(ch)
         user = (f"POSITION: {self.part_name(ch)}, {label(ch)}\n\n"
                 f"STORY SO FAR (recaps of the chapters just before this one):\n{recaps}\n\n"
                 f"WHO'S WHO (from earlier chapters):\n{self.cast(ch, hits)}\n\n"
                 f"HOW THE PREVIOUS CHAPTER ENDS IN ENGLISH (for voice and wording; do not output):\n"
                 f"{self.previous_end(ch)}\n\n"
                 f"GLOSSARY:\n{glossary_block(hits)}\n\n"
-                f"CHAPTER (numbered paragraphs, [0] is the title):\n{number_paragraphs(src)}")
+                + (f"LINES SEEN BEFORE (and the paragraph each is in there, in English):\n{echoes}\n\n"
+                   if echoes else "")
+                + f"CHAPTER (numbered paragraphs, [0] is the title):\n{number_paragraphs(src)}")
         req = Request(self.model, prompts.TRANSLATE_SYSTEM, user, max_tokens=64000,
                       effort=self.effort)
         terms = [h.term for h in enforced(hits)]
         return Job(ch.seq, self.key(ch), req, {
             "source": src, "glossary": glossary_block(hits), "terms": terms,
-            "binding": self.store.binding,
+            "binding": self.store.binding, "echoed": echoed,
             "missing_recaps": missing,
         })
 
@@ -350,12 +376,13 @@ class TranslateStage(Stage):
         skipped: list[str] = []
         plain = dict(out)
         if self.cfg.polish:
-            try:
-                polished = self.polish(job, out, matcher, backend, usage)
-            except (UsageLimitError, BackendSetupError):
-                raise
-            except ModelError as e:
-                skipped.append(f"the English wasn't polished: {e}")
+            for first, last in self.sections(len(src) - 1):
+                try:
+                    polished += self.polish(job, out, first, last, matcher, backend, usage)
+                except (UsageLimitError, BackendSetupError):
+                    raise
+                except ModelError as e:
+                    skipped.append(f"the English of [{first}] to [{last}] wasn't polished: {e}")
         if self.cfg.review:
             try:
                 reviewed = self.review(job, out, matcher, backend, usage, read)
@@ -375,10 +402,12 @@ class TranslateStage(Stage):
         return Outcome(data, reply.model, usage, warnings)
 
     @staticmethod
-    def side_by_side(job: Job, out: dict[int, str]) -> str:
-        """The finished chapter, each Chinese paragraph with its English, for an editor's prompt."""
+    def side_by_side(job: Job, out: dict[int, str], first: int = 0, last: int | None = None) -> str:
+        """The finished chapter or a stretch of it, each Chinese paragraph with its English, for
+        an editor's prompt."""
         src: list[str] = job.ctx["source"]
-        pairs = "\n".join(f"[{n}] {src[n]}\n    {out[n]}" for n in range(len(src)))
+        stop = len(src) if last is None else min(last + 1, len(src))
+        pairs = "\n".join(f"[{n}] {src[n]}\n    {out[n]}" for n in range(max(0, first), stop))
         return (f"GLOSSARY:\n{job.ctx['glossary']}\n\nCHAPTER (each Chinese paragraph, then its "
                 f"English):\n{pairs}")
 
@@ -388,19 +417,30 @@ class TranslateStage(Stage):
         one = check_translation([src], {0: new}, matcher)
         return not one.hard and len(one.issues) <= len(check_translation([src], {0: old}, matcher).issues)
 
-    def polish(self, job: Job, out: dict[int, str], matcher: Matcher, backend: Backend,
-               usage: list[dict]) -> int:
-        """Have the finished chapter's English edited to read like a novel. Returns how many
-        paragraphs changed. An edit that fails the checks, or loses much of a paragraph's
-        length, is dropped for the wording it was to replace."""
+    @classmethod
+    def sections(cls, paras: int) -> list[tuple[int, int]]:
+        """Paragraphs 1 to `paras` in even stretches of about SECTION, as (first, last)."""
+        parts = max(1, round(paras / cls.SECTION))
+        ends = [round(paras * i / parts) for i in range(parts + 1)]
+        return [(a + 1, b) for a, b in zip(ends, ends[1:]) if b > a]
+
+    def polish(self, job: Job, out: dict[int, str], first: int, last: int, matcher: Matcher,
+               backend: Backend, usage: list[dict]) -> int:
+        """Have a section of the finished chapter edited to read like a novel. Returns how many
+        paragraphs changed. An edit that fails the checks, loses much of a paragraph's length or
+        rewords a line an earlier chapter has is dropped for the wording it was to replace."""
         src: list[str] = job.ctx["source"]
-        edit = backend.complete(Request(self.model, prompts.POLISH_SYSTEM, self.side_by_side(job, out),
-                                        max_tokens=32000, effort=self.effort))
+        user = (self.side_by_side(job, out, first - self.AROUND, last + self.AROUND)
+                + f"\n\nEdit only paragraphs [{first}] to [{last}]. The others are there for context.")
+        edit = backend.complete(Request(self.model, prompts.POLISH_SYSTEM, user, max_tokens=32000,
+                                        effort=self.effort))
         usage.append(edit.usage)
         new, dups = parse_numbered(edit.text)
         changed = 0
         for n, text in new.items():
-            if not 0 < n < len(src) or n in dups or out[n] == OMIT or fixed_line(src[n]) is not None:
+            if not first <= n <= last or n in dups or n in job.ctx["echoed"]:
+                continue
+            if out[n] == OMIT or fixed_line(src[n]) is not None:
                 continue
             words = len(out[n].split())
             if text in (out[n], "", OMIT) or (words >= 12 and len(text.split()) < 0.6 * words):
@@ -474,6 +514,41 @@ def recheck_warnings(store: Store) -> int:
             store.update_output_data("translate", ch.seq, data)
             changed += 1
     return changed
+
+
+def clean_store(cfg: Config, store: Store) -> Cleaned:
+    """Clean the source text of a store that already has work in it, and carry the work over. A
+    translation loses the paragraphs its source lost, so the two still line up. A chapter that lost
+    only whole paragraphs stays current; one with a paragraph trimmed is left to be redone, since
+    its English may have the debris in it."""
+    chapters = store.chapters(kinds=("chapter", "extra", "note"))
+    done = clean(chapters)
+    if not done:
+        return done
+    trimmed = {t[0] for t in done.trimmed}
+    lost: dict[int, set[int]] = {}
+    for seq, n, _ in done.dropped:
+        lost.setdefault(seq, set()).add(n)
+
+    def current() -> dict[str, set[int]]:
+        out = {}
+        for name in STAGES:
+            stage, rows = make_stage(name, cfg, store), store.outputs(name)
+            out[name] = {c.seq for c in store.chapters([s for s in lost if s in rows and s not in trimmed])
+                         if rows[c.seq]["key"] == stage.key(c)}
+        return out
+    was = current()
+    store.replace_chapters(chapters)
+    for seq, gone in lost.items():
+        data = store.output_data("translate", seq)
+        if data:
+            data["paras"] = [p for n, p in enumerate(data["paras"]) if n not in gone]
+            store.update_output_data("translate", seq, data)
+    for name, seqs in was.items():
+        stage = make_stage(name, cfg, store)
+        for c in store.chapters(seqs):
+            store.rekey_output(name, c.seq, stage.key(c))
+    return done
 
 
 STAGES = {"extract": ExtractStage, "summarize": SummarizeStage, "translate": TranslateStage}

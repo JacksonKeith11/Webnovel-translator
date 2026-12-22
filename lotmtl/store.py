@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Iterable, Iterator
 
+from .echoes import repeated_lines
 from .epub_in import Chapter
 
 SCHEMA = """
@@ -136,6 +137,7 @@ class Store:
         self.conn.commit()
         self._lock = threading.RLock()
         self._binding = None
+        self._repeats = None
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
@@ -154,7 +156,7 @@ class Store:
     # --- chapters -------------------------------------------------------------
 
     def replace_chapters(self, chapters: list[Chapter]) -> None:
-        self._binding = None
+        self._binding = self._repeats = None
         with self.tx() as c:
             c.execute("DELETE FROM chapters")
             c.executemany(
@@ -188,6 +190,13 @@ class Store:
             from .glossary import Binding   # glossary imports Term from here
             self._binding = Binding("\n".join(c.title + "\n" + c.text for c in self.chapters()))
         return self._binding
+
+    @property
+    def repeats(self) -> dict[str, list[tuple[int, int]]]:
+        """The lines that come back in a later chapter (echoes.repeated_lines), found once per store."""
+        if self._repeats is None:
+            self._repeats = repeated_lines(self.chapters())
+        return self._repeats
 
     @staticmethod
     def _chapter(r: sqlite3.Row) -> Chapter:
@@ -282,6 +291,11 @@ class Store:
         with self.tx() as c:
             c.execute("UPDATE outputs SET data=? WHERE stage=? AND seq=?",
                       (json.dumps(data, ensure_ascii=False), stage, seq))
+
+    def rekey_output(self, stage: str, seq: int, key: str) -> None:
+        """Mark an output as current for inputs that changed without changing what it should be."""
+        with self.tx() as c:
+            c.execute("UPDATE outputs SET key=? WHERE stage=? AND seq=?", (key, stage, seq))
 
     def log_usage(self, stage: str, model: str, usage: dict, batch: bool) -> None:
         with self.tx() as c:

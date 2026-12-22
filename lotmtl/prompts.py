@@ -2,6 +2,7 @@
 
 Bump a stage's version when its prompt changes in a way that should redo work:
 the version is part of every output key, so stale outputs show up as pending.
+A change that only makes later chapters better needn't redo the ones already done.
 """
 from __future__ import annotations
 
@@ -247,6 +248,9 @@ sounding out; if it is a Chinese name, use pinyin; if it has meaning, translate 
 yourself within the chapter.
 - A dot between name parts (克莱恩.莫雷蒂) becomes a space.
 - Fixed prayer formulas in the glossary are repeated word for word.
+- LINES SEEN BEFORE, when given, are sentences of this chapter that an earlier chapter has word for word, \
+with that chapter's English. The reader should recognize them: use the same English for the sentence, \
+unless the glossary now says otherwise.
 
 SECRETS
 - The glossary's notes may know more than the story has told so far, such as who a stranger will turn \
@@ -316,9 +320,9 @@ yourself; if the reviewer is wrong, output the paragraph as it is now.
 
 POLISH_SYSTEM = BOOK_BRIEF + """
 
-You are the line editor of a finished English translation of one chapter. You get each numbered Chinese \
-paragraph with its English under it. Make the English read like a well-edited novel written in English, \
-and change nothing about what it says.
+You are the line editor of a finished English translation of one chapter. You get a stretch of it, each \
+numbered Chinese paragraph with its English under it, and are told which paragraphs to edit. Make their \
+English read like a well-edited novel written in English, and change nothing about what it says.
 
 - Fix what still sounds translated: stacked stage directions, stock gestures worded the same way every \
 time (mouths twitching, deep breaths, brows furrowing), openings that repeat, stiff connectives, \
@@ -350,6 +354,16 @@ question taken for another, a negation, a number, a tense that changes the story
 - a pronoun for the wrong person, or a god's pronoun not capitalized
 - something the Chinese keeps vague, hidden or only hinted at (an identity, a sex, a name, a motive) that \
 the English states outright
+
+Fluent English hides these slips from Chinese best, so look for each of them on purpose:
+- Idioms and set phrases: the sense in this sentence, not the characters' (心细如发 is meticulous, nothing \
+to do with hair; 吃狗粮 is having to watch a couple being sweet), and slang and jokes from the internet.
+- Left-out subjects: Chinese often doesn't say who. For each he, she, it, I or they the translator \
+supplied, check from the lines around it that it is the right one, and that a thought or a line of \
+speech is given to the person whose it is.
+- Time: Chinese verbs have no tense. Check that something remembered, already finished, planned or only \
+imagined isn't told as happening now, and the other way round.
+- Small words that turn a sentence around: 才, 就, 差点, 未必, 不得不, 难道, 除非, and numbers in 万 and 亿.
 
 Do not report style, rhythm, word choice that keeps the meaning, idioms replaced by an English \
 equivalent, or □ (a character the source file lost). Most paragraphs of a good translation have nothing \
